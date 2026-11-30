@@ -590,8 +590,11 @@ to get under the Free-plan 1 GB. The camera originals (median long side
 3731px, up to 8188px) now exist in exactly one place:
 
 - **Path:** `/Users/nikakodiashvili/rentcottage-photo-backup` (the owner's Mac)
-- **Size:** 1453 files, 2,023,289,007 bytes (2.02 GB / 1.88 GiB), plus
-  `manifest.json` (1451 entries with size + sha256, written 2026-11-27T20:55Z)
+- **Size:** 1,451 photos, 2,023,106,727 bytes (2.02 GB / 1.88 GiB), each
+  listed with size + sha256 in `manifest.json` (written 2026-11-27T20:55Z).
+  All 1,451 verified against it on 2026-11-30: none missing, none altered.
+  (The folder also holds two macOS `.DS_Store` files, 182,280 bytes, which
+  are not photos.)
 
 Nothing else holds them: not Supabase, not git, not another machine. If
 that disk is lost, they are gone. **Copy it off this machine** (external
