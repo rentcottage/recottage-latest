@@ -579,6 +579,58 @@ name the old spelling to assert its absence.
 
 ---
 
+## 1f. Property photos — storage, the only full-resolution copy, fixes (2026-11-30)
+
+### ⚠️ Single point of failure: the full-resolution originals
+
+On 2026-11-27/28 (`2a25400`, `scripts/compress-originals.mjs --apply`) every
+property photo in the `property-photos` bucket was **overwritten in place**
+with a copy capped at 2000px long side, JPEG q80 (1278 replaced, 173 kept),
+to get under the Free-plan 1 GB. The camera originals (median long side
+3731px, up to 8188px) now exist in exactly one place:
+
+- **Path:** `/Users/nikakodiashvili/rentcottage-photo-backup` (the owner's Mac)
+- **Size:** 1453 files, 2,023,289,007 bytes (2.02 GB / 1.88 GiB), plus
+  `manifest.json` (1451 entries with size + sha256, written 2026-11-27T20:55Z)
+
+Nothing else holds them: not Supabase, not git, not another machine. If
+that disk is lost, they are gone. **Copy it off this machine** (external
+drive and/or cloud) and record here where the copies are. Until then, do not
+delete or move the folder; `compress-originals.mjs` and the 2026-11-30 JPEG
+conversion both read from it.
+
+### What the 2000px cap means for reels
+
+render.py cover-crops each photo to 1080×1920 (9:16), so what matters is the
+height of that crop, which for a landscape photo is its short side. Under the
+cap a 4:3 landscape tops out at 2000×1500 (1.28× upscale), 3:2 at 2000×1333
+(1.44×), 16:9 at 2000×1125 (1.71×). Since 2026-11-30 the reel job
+(rentcottage-reels `social/lib/photo-size.js`) leaves out photos with a short
+side under 960px, puts ≥1280px and portrait photos first, and skips a cottage
+with fewer than 5 usable photos: **18 of the 101 reel-eligible listings** are
+skipped on that rule (measured 2026-11-30). Most of them were small at upload
+(WhatsApp/Facebook copies, 480–960px), not shrunk by the cap.
+
+### Fixes applied 2026-11-30
+
+- **8 listings had no JPEG at all** (WebP, made by our own uploaders: the host
+  form saved WebP from 2026-07-13 until `2a25400`; the admin Photo Manager
+  until this change). Instagram image posts need JPEG, so they could never be
+  posted. Their 68 photos were converted from the backup (≤2000px, q80
+  mozjpeg, EXIF baked in), uploaded at `<name>.jpg` next to the old object
+  (so the `-400`/`-1600` variant names are unchanged), verified byte-for-byte,
+  and the rows updated: Dusheti Inn Cottages, Twin Villa in Sager, Vakhrama,
+  Villa Klarjeti, Villa Krystal San, კავკასიონის ხედი, კოტეჯი ჟა ღე, მწვანე ოდა
+  – Green Oda. The old WebP/PNG objects are still in the bucket (unreferenced).
+  The ninth (`14cb8d6c`, title is a Google Maps link, 3 PNG screenshots) was
+  left for the owner.
+- **The admin Photo Manager now saves JPEG** (`ORIGINAL_COMPRESSION`, same as
+  host uploads); a test guards it.
+- **23 zero-byte objects deleted** from `property-photos` and their URLs
+  removed from the rows: Villa Vejini (2 of 10), კოტეჯი "სამეგობრო" (1 of 3),
+  and the rejected "Seaside cottage კოტეჯი სისაიდი" (all 10 — it now has no
+  photos). The other 10 were referenced nowhere. None was in the backup.
+
 ## 2. Open follow-ups
 
 1. **Cancelled pay-now test** — the cancelled pay-now booking attempt was never

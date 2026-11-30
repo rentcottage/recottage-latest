@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../../../i18n';
 import { compressImage } from '../../../lib/imageCompression';
+import { ORIGINAL_COMPRESSION } from '../../../lib/photoUpload';
 
 type CoverPosition = 'top' | 'center' | 'bottom';
 
@@ -22,8 +23,11 @@ interface Props {
  *
  * Uploads go straight to Storage through a single-use signed URL minted by the
  * edge function — the service-role key never reaches the browser. Files are put
- * through the same `compressImage` the public become-host form uses, so admin
- * uploads are byte-for-byte consistent with host uploads (WebP, 2560px, q0.85).
+ * through `compressImage` with the same settings as host uploads
+ * (ORIGINAL_COMPRESSION: JPEG q0.8, longest edge ≤2000px), so admin uploads are
+ * consistent with them. Originals must be JPEG: Instagram image posts accept
+ * only JPEG, and the social jobs skip any other format. Until 2026-11-30 this
+ * saved WebP, which left 8 listings with no postable photo.
  *
  * Removing a photo drops it from the list only; the bucket object is left in
  * place. Deleting objects is a separate, deliberate cleanup job — an object may
@@ -86,18 +90,20 @@ export default function PhotoManager({
       setBusy(t('admin.hostApplications.photoUploading', { name: file.name, n: i + 1, total: files.length }));
       try {
         // Identical treatment to the public host form.
-        const compressed = await compressImage(file);
+        const compressed = await compressImage(file, ORIGINAL_COMPRESSION);
 
         const slot = await callAdmin({
           action: 'create-photo-upload-url',
           applicationId,
-          filename: compressed.name.replace(/\.[^.]+$/, '') + '.webp',
+          // compressImage names its output for the format it produced (.jpg),
+          // or returns the original file unchanged if it could not improve it.
+          filename: compressed.name,
         });
         if (!slot.ok || !slot.data.signedUrl) throw new Error(String(slot.data.error ?? 'no upload URL'));
 
         const put = await fetch(slot.data.signedUrl as string, {
           method: 'PUT',
-          headers: { 'Content-Type': compressed.type || 'image/webp' },
+          headers: { 'Content-Type': compressed.type || 'image/jpeg' },
           body: compressed,
         });
         if (!put.ok) throw new Error(`storage ${put.status}`);

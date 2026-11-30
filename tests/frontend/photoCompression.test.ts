@@ -7,6 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   compressImage, scaleToFit, hasTransparentPixel, pickOutputType, swapExtension,
 } from '../../src/lib/imageCompression.ts';
@@ -51,4 +52,14 @@ test('if compression fails, the original file is uploaded as-is', async () => {
   // Types we never re-encode pass straight through.
   const heic = new File([new Uint8Array([1, 2, 3])], 'IMG.heic', { type: 'image/heic' });
   assert.equal(await compressImage(heic, { format: 'jpeg' }), heic);
+});
+
+test('the admin Photo Manager saves JPEG originals like host uploads, never WebP', () => {
+  // Instagram image posts take JPEG only, and the social jobs skip other
+  // formats: the WebP originals this used to save left 8 listings unpostable.
+  const src = readFileSync(new URL('../../src/pages/admin/components/PhotoManager.tsx', import.meta.url), 'utf8');
+  assert.match(src, /compressImage\(file, ORIGINAL_COMPRESSION\)/);
+  assert.doesNotMatch(src, /'\.webp'|'image\/webp'/);
+  const upload = readFileSync(new URL('../../src/lib/photoUpload.ts', import.meta.url), 'utf8');
+  assert.match(upload, /ORIGINAL_COMPRESSION = \{ maxEdge: 2000, quality: 0\.8, format: 'jpeg' \}/);
 });

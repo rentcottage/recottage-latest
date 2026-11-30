@@ -4,8 +4,9 @@
  * Host cameras produce large JPEGs (measured up to ~3.6 MB each). We re-encode
  * them in the browser BEFORE upload to cut permanent storage: downscale to a
  * sane maximum edge and re-encode. Host uploads (src/lib/photoUpload.ts) use
- * JPEG q0.8 at ≤2000px, like the existing originals; the admin Photo Manager
- * uses the WebP default. Typically 60–90% smaller than the raw camera file. The
+ * JPEG q0.8 at ≤2000px, like the existing originals, and so does the admin
+ * Photo Manager (since 2026-11-30; it saved WebP before). Typically 60–90%
+ * smaller than the raw camera file. The
  * smaller display sizes (-400 / -1600 WebP) are stored next to the original by
  * src/lib/photoUpload.ts; see src/lib/imageUrl.ts.
  *
