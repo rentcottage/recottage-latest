@@ -741,8 +741,12 @@ another account" are translated (en/ka/ru). Owner-tested on a Vercel preview
 (Google return, signed-out notice, verified captcha, and the full
 unverified → SMS → captcha path) before merging.
 
-⚠️ The contact form behind "Contact us" posts to `readdy.ai/api/form/…` (the
-old site builder). Whether those messages reach the owner is unconfirmed.
+The contact form behind "Contact us" (and the footer's) posts to
+`readdy.ai/api/form/…`. **It delivers:** the owner sent a test on 2026-12-04
+and it arrived by email from `notifications@readdy.ai` (via
+`tlncnb.readdy.co`). The open point is not delivery but routing: guest
+messages pass through a third-party service belonging to the old site
+builder, which RentCottage no longer uses — §2 item 24.
 
 ### Test-account changes — 2026-12-03 (owner-approved)
 The unverified-phone path was tested on the owner's spare Google account
@@ -755,8 +759,9 @@ The unverified-phone path was tested on the owner's spare Google account
 - After: **no number, unverified** — the exact restore (number ending 89) is
   refused by `enforce_unique_contact`, because that number is on two other
   accounts; the owner chose to leave it empty. `…128` free again.
-- Reused 2026-12-04 to check the `/profile` display fix: `…128` set
-  unverified again for the check (no SMS), then cleared again — `afc57f99`
+- Reused 2026-12-04 for the `/profile` display fix: `…128` set unverified
+  again (no SMS) — the check itself never happened (Google auto-selected the
+  owner's own account on the preview; see below) — then cleared again — `afc57f99`
   ends with no number, unverified; `…128` on no account.
 
 ### Finding: one number on several accounts
@@ -789,8 +794,14 @@ cached copy whenever the user object changed. It now shows the number from
 the database first (with "not verified" + "verify now"), redeems the signup
 binding afterwards (8 s cap), never blanks a loaded number, and shows "…"
 until the database answers. Root cause not reproduced (no signed-in session
-on this machine); owner checked the preview as `afc57f99` with `…128`
-unverified before it shipped.
+on this machine).
+
+**Not verified in a browser.** The preview check never saw the target state:
+on the preview domain Google kept auto-selecting the owner's own account, so
+the `afc57f99` ("Nick Black") profile with `…128` unverified was never
+displayed. Shipped on code review and tests alone, as a deliberate owner
+decision. The first real confirmation will be an unverified user's
+`/profile` in production.
 
 ### Still user-writable on `profiles`
 `role` and `email` are still writable by the user on their own row.
@@ -935,6 +946,13 @@ anything starts trusting it — §2 item 22.
     number was resolved 2026-12-04). None of those accounts can (re)verify
     the number while another holds it. Decide per number which account keeps
     it; the remaining four are unchanged.
+24. **Guest contact messages route through readdy.ai** (§1g). The contact
+    form (footer and the booking widget's "Contact us") posts to
+    `readdy.ai/api/form/…` and arrives from `notifications@readdy.ai` — it
+    works (owner test 2026-12-04), but it is a third-party service from the
+    old site builder that RentCottage no longer uses, holding guest names,
+    emails and messages. Move the form to our own endpoint (e.g. an Edge
+    Function sending through the same mail provider as booking emails).
 
 ---
 
