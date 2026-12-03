@@ -125,7 +125,7 @@ export async function upsertProfile(user: User): Promise<void> {
     .eq('id', user.id)
     .maybeSingle();
 
-  const updatePayload: Record<string, string | boolean> = {
+  const updatePayload: Record<string, string> = {
     email: user.email ?? '',
   };
 
@@ -141,22 +141,21 @@ export async function upsertProfile(user: User): Promise<void> {
   updatePayload.full_name = `${resolvedFirst} ${resolvedLast}`.trim();
 
   // Only set phone if the profile currently has none — never overwrite an existing phone.
-  // Prefer the local stash (it may carry a verified flag); fall back to the copy
-  // in user_metadata, which is what makes this work across browsers and devices.
+  // Prefer the local stash; fall back to the copy in user_metadata, which is
+  // what makes this work across browsers and devices.
+  // The number is saved UNVERIFIED. The browser cannot write phone_verified
+  // (the database refuses it); a number proven by SMS at signup is marked
+  // verified by ensurePhoneVerification(), which redeems the server-side
+  // binding phone-otp made at signup.
   const stashedPhone = localStorage.getItem('rc_pending_phone');
   const metaPhone = typeof meta?.phone === 'string' ? meta.phone.trim() : '';
   const pendingPhone = stashedPhone || metaPhone;
   if (!existing?.phone && pendingPhone) {
     updatePayload.phone = pendingPhone;
-    // Verified status is only ever honoured from the local stash, which is set
-    // right after a real SMS check. Metadata is user-writable, so a phone
-    // arriving that way is saved unverified.
-    if (stashedPhone && localStorage.getItem('rc_pending_phone_verified') === '1') {
-      updatePayload.phone_verified = true;
-    }
     localStorage.removeItem('rc_pending_phone');
-    localStorage.removeItem('rc_pending_phone_verified');
   }
+  // Written by builds before the flag moved server-side; meaningless now.
+  localStorage.removeItem('rc_pending_phone_verified');
 
   const { error: updateErr } = await supabase
     .from('profiles')
@@ -247,6 +246,7 @@ export async function signUpWithEmail(
   password: string,
   phone?: string,
   captchaToken?: string,
+  /** The caller just passed the SMS check for `phone`. Decides whether to bind and redeem it; never written to the profile. */
   phoneVerified = false,
   /** From verifyPhoneOtp() — binds the SMS check to the new account, server-side. */
   phoneClaimToken?: string,
@@ -326,6 +326,16 @@ export async function signUpWithEmail(
     return { session: null, user: null, error: EMAIL_TAKEN_MESSAGE, confirmationRequired: false };
   }
 
+  // Bind the SMS verification to the new account, server-side, whichever way
+  // signup went. The claim token proves this visitor passed the SMS check a
+  // moment ago; phone-otp records the binding on the OTP row, and the profile
+  // is marked verified only when the account redeems it (claimPhoneVerification,
+  // below or on first sign-in). The browser never writes phone_verified — the
+  // database refuses it.
+  if (data.user && phone?.trim() && phoneVerified && phoneClaimToken) {
+    await attachPhoneVerification(phone.trim(), phoneClaimToken, data.user.id);
+  }
+
   // "Confirm email" DISABLED → Supabase returns a session immediately
   if (data.session && data.user) {
     // Use merge upsert (no ignoreDuplicates) so phone is always saved
@@ -337,7 +347,6 @@ export async function signUpWithEmail(
         full_name: fullName,
         email: email.trim(),
         phone: phone?.trim() ?? '',
-        phone_verified: phoneVerified,
         role: 'customer',
         created_at: new Date().toISOString(),
       },
@@ -374,24 +383,17 @@ export async function signUpWithEmail(
       };
     }
     if (profileError) console.error('Profile creation error:', profileError);
+    // Signed in already, so redeem the binding made above straight away.
+    if (!profileError && phoneVerified) await claimPhoneVerification();
     return { session: data.session, user: data.user, error: null, confirmationRequired: false };
   }
 
   // "Confirm email" ENABLED → user exists but no session yet; confirmation email was sent
   if (data.user && !data.session) {
-    // Bind the SMS verification to the new account server-side. This is what
-    // makes it survive the confirmation gap: the localStorage stash below only
-    // works if the confirmation link is opened in this very browser — not on a
-    // phone, not on www when signup happened on the apex domain, and not when
-    // the user just logs in instead of landing on /auth/callback. Whenever that
-    // failed, the profile asked them to verify a number they had already proven.
-    if (phone?.trim() && phoneVerified && phoneClaimToken) {
-      await attachPhoneVerification(phone.trim(), phoneClaimToken, data.user.id);
-    }
-    // Fast path for the same-browser case, so the flag lands without a round trip.
+    // The binding made above is redeemed on first sign-in (auth-callback, the
+    // profile page). The stash only carries the number itself, unverified.
     if (phone?.trim()) {
       localStorage.setItem('rc_pending_phone', phone.trim());
-      if (phoneVerified) localStorage.setItem('rc_pending_phone_verified', '1');
     }
     return { session: null, user: data.user, error: null, confirmationRequired: true };
   }

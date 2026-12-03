@@ -251,6 +251,11 @@ export default function AuthModals({
     try {
       // Verify the SMS code once; if account creation later fails (e.g. captcha
       // expiry), we keep `otpVerified` so the user can retry without re-entering it.
+      // Read the claim token from this variable, not from state: a setState in
+      // this handler is not visible until the next render, so passing
+      // otpClaimToken below sent '' on the first try and the server-side
+      // binding was silently skipped.
+      let claimToken = otpClaimToken;
       if (!otpVerified) {
         if (otpCode.replace(/\D/g, '').length !== 6) {
           setOtpError(t('account.authModals.enterSixDigitError'));
@@ -265,7 +270,8 @@ export default function AuthModals({
           );
           return;
         }
-        setOtpClaimToken(v.claimToken ?? '');
+        claimToken = v.claimToken ?? '';
+        setOtpClaimToken(claimToken);
         setOtpVerified(true);
       }
 
@@ -277,7 +283,7 @@ export default function AuthModals({
         otpSentTo,
         signupCaptchaToken,
         true, // phone verified via SMS
-        otpClaimToken,
+        claimToken,
       );
 
       if (error) {

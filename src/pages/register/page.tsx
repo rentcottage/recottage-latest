@@ -119,6 +119,11 @@ export default function RegisterPage() {
     try {
       // Verify once and remember it: if account creation then fails (an expired
       // captcha, say), the visitor retries without burning another SMS.
+      // Read the claim token from this variable, not from state: a setState in
+      // this handler is not visible until the next render, so passing
+      // otpClaimToken below sent '' on the first try and the server-side
+      // binding was silently skipped.
+      let claimToken = otpClaimToken;
       if (!otpVerified) {
         if (otpCode.replace(/\D/g, '').length !== 6) {
           setOtpError(t('account.authModals.enterSixDigitError'));
@@ -133,7 +138,8 @@ export default function RegisterPage() {
           );
           return;
         }
-        setOtpClaimToken(v.claimToken ?? '');
+        claimToken = v.claimToken ?? '';
+        setOtpClaimToken(claimToken);
         setOtpVerified(true);
       }
 
@@ -145,7 +151,7 @@ export default function RegisterPage() {
         otpSentTo,
         captchaToken,
         true, // phone proven by SMS just now
-        otpClaimToken,
+        claimToken,
       );
       if (err) {
         setOtpError(err);

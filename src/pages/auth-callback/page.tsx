@@ -9,6 +9,11 @@ import { useT } from '../../i18n';
  * it was stashed in localStorage. Now that we have a real session, save it to
  * the profiles table and clear the stash.
  * Uses upsert so it works even if the profile row doesn't exist yet.
+ *
+ * The number is saved UNVERIFIED: the browser cannot write phone_verified (the
+ * database refuses it). ensurePhoneVerification(), called right after this,
+ * redeems the binding phone-otp made at signup and marks it verified
+ * server-side — on any device, not only in the browser that signed up.
  */
 async function savePendingPhone(userId: string, metadataPhone?: string): Promise<void> {
   const stashed = localStorage.getItem('rc_pending_phone');
@@ -16,14 +21,10 @@ async function savePendingPhone(userId: string, metadataPhone?: string): Promise
   // a different device (or on www rather than the apex domain) still keeps the
   // number the visitor typed at registration.
   const pending = stashed || metadataPhone?.trim() || '';
+  // Written by builds before the flag moved server-side; meaningless now.
+  localStorage.removeItem('rc_pending_phone_verified');
   if (!pending) return;
-  // Verified only counts when it came from the local stash written straight
-  // after an SMS check — user_metadata is user-writable.
-  const verified = !!stashed && localStorage.getItem('rc_pending_phone_verified') === '1';
-  // Without the stash the number is saved unverified here; ensurePhoneVerification()
-  // below then redeems the server-side binding made at signup, which is what
-  // covers confirming the email on a different device or origin.
-  const payload = verified ? { phone: pending, phone_verified: true } : { phone: pending };
+  const payload = { phone: pending };
   try {
     // First try update (profile row should exist after upsertProfile)
     const { error: updateErr } = await supabase
@@ -39,7 +40,6 @@ async function savePendingPhone(userId: string, metadataPhone?: string): Promise
     }
 
     localStorage.removeItem('rc_pending_phone');
-    localStorage.removeItem('rc_pending_phone_verified');
   } catch {
     // non-fatal — ProfileCompletionGate will catch it if phone is still missing
   }
