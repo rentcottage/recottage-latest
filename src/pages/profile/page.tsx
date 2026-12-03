@@ -60,6 +60,12 @@ export default function Profile() {
 
   // Phone verification: changing the number requires re-verifying it by SMS.
   const [phoneVerified, setPhoneVerified] = useState(false);
+  // The number shown comes from the database only. Until that read lands the
+  // field shows "…", never "—" — a dash reads as "no number saved", and a user
+  // who believes that re-enters their own number and is told it is "already
+  // registered to another account".
+  const [phoneLoadedFor, setPhoneLoadedFor] = useState<string | null>(null);
+  const dbPhoneRef = useRef<{ userId: string; phone: string } | null>(null);
   const [verifyOpen, setVerifyOpen] = useState(false);
   const [verifyPhone, setVerifyPhone] = useState('');
 
@@ -80,14 +86,7 @@ export default function Profile() {
   const [bookings, setBookings] = useState<Booking[]>([]);
 
   // Load full profile from Supabase — this is the source of truth for phone, name, etc.
-  const loadProfileFromSupabase = async (userId: string) => {
-    // A number proven by SMS at signup is only written to the profile once the
-    // account has a session. If the email was confirmed elsewhere — another
-    // device, the other origin — or the user just logged in, that write never
-    // happened and this page would ask them to verify all over again. Redeem
-    // the signup binding first; it is a no-op for an already-verified account.
-    await ensurePhoneVerification(userId);
-
+  const loadProfileFromSupabase = async (userId: string, redeemSignupVerification = true) => {
     const { data } = await supabase
       .from('profiles')
       .select('avatar_url, phone, phone_verified, first_name, last_name, full_name, email')
@@ -105,6 +104,8 @@ export default function Profile() {
     // Always sync phone from Supabase — this is the authoritative source
     // regardless of what's in localStorage
     const phoneFromDb = data.phone ?? '';
+    dbPhoneRef.current = { userId, phone: phoneFromDb };
+    setPhoneLoadedFor(userId);
     const firstNameFromDb = data.first_name ?? '';
     const lastNameFromDb = data.last_name ?? '';
     const emailFromDb = data.email ?? '';
@@ -123,6 +124,21 @@ export default function Profile() {
       ...(lastNameFromDb && { lastName: lastNameFromDb }),
       ...(emailFromDb && { email: emailFromDb }),
     }));
+
+    // A number proven by SMS at signup is only written to the profile once the
+    // account has a session. If the email was confirmed elsewhere — another
+    // device, the other origin — or the user just logged in, that write never
+    // happened. Redeem the signup binding AFTER the number is on screen (it
+    // makes a network call for every unverified account, and the page used to
+    // wait on it before showing anything), and re-read only if it changed
+    // something.
+    if (redeemSignupVerification && !data.phone_verified) {
+      const redeemed = await Promise.race([
+        ensurePhoneVerification(userId).catch(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000)),
+      ]);
+      if (redeemed) await loadProfileFromSupabase(userId, false);
+    }
   };
 
   const loadBookings = async (email: string) => {
@@ -158,8 +174,12 @@ export default function Profile() {
     if (users[email]) {
       // Existing local user — strip avatar from stored data (we use Supabase now)
       const { password: _pw, avatar: _av, ...profile } = users[email];
-      setUserProfile({ ...defaultProfile, ...profile, avatar: '' });
-      setEditForm({ ...defaultProfile, ...profile, avatar: '' });
+      // The phone is never taken from this local copy once the database has
+      // answered for this account — a re-run of this effect (the user object
+      // changes on token refresh) must not blank a number already shown.
+      const phone = dbPhoneRef.current?.userId === user.id ? dbPhoneRef.current.phone : '';
+      setUserProfile({ ...defaultProfile, ...profile, phone, avatar: '' });
+      setEditForm({ ...defaultProfile, ...profile, phone, avatar: '' });
     } else {
       // Social login user — build profile from Supabase metadata
       const meta = user.user_metadata ?? {};
@@ -169,7 +189,7 @@ export default function Profile() {
         firstName: nameParts[0] ?? '',
         lastName: nameParts.slice(1).join(' '),
         email,
-        phone: '',
+        phone: dbPhoneRef.current?.userId === user.id ? dbPhoneRef.current.phone : '',
         bio: '',
         location: '',
         joinDate: new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
@@ -371,6 +391,7 @@ export default function Profile() {
   const handleProfilePhoneVerified = (normalizedPhone: string) => {
     setVerifyOpen(false);
     setPhoneVerified(true);
+    if (user) dbPhoneRef.current = { userId: user.id, phone: normalizedPhone };
     // Base on userProfile so this works both from Edit Profile and the read-view
     // "Verify now" button.
     const merged = { ...userProfile, phone: normalizedPhone };
@@ -622,7 +643,7 @@ export default function Profile() {
                 )}
 
                 {/* Complete Profile Banner — phone missing */}
-                {!isEditing && userProfile.firstName && userProfile.lastName && !userProfile.phone && (
+                {!isEditing && userProfile.firstName && userProfile.lastName && !userProfile.phone && phoneLoadedFor === user?.id && (
                   <div className="mb-5 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3">
                     <div className="w-5 h-5 flex items-center justify-center flex-shrink-0 mt-0.5">
                       <i className="ri-phone-line text-amber-500"></i>
@@ -878,7 +899,9 @@ export default function Profile() {
                       <div>
                         <label className="block text-xs md:text-sm font-medium text-gray-500">{t('account.profile.phone')}</label>
                         <div className="mt-0.5 flex items-center gap-2 flex-wrap">
-                          <p className="text-sm md:text-base text-gray-900">{userProfile.phone || '—'}</p>
+                          <p className="text-sm md:text-base text-gray-900">
+                            {userProfile.phone || (phoneLoadedFor === user?.id ? '—' : '…')}
+                          </p>
                           {userProfile.phone && (phoneVerified ? (
                             <span className="inline-flex items-center gap-1 text-xs font-medium text-green-600 bg-green-50 border border-green-200 rounded-full px-2 py-0.5">
                               <i className="ri-checkbox-circle-line"></i> {t('account.profile.verified')}

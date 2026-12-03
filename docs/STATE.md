@@ -1,7 +1,7 @@
 # RentCottage — deployed state
 
 Snapshot taken 2026-09-21 (end of day). `main` = `origin/main` = **3c71203**.
-Updated 2026-12-03: §1g (phone verification). Updated 2026-09-26: §2 item 17 (the nightly rebuild is live), the §1a reels
+Updated 2026-12-04: §1g (phone verification, phase 2, test account, shared numbers). Updated 2026-09-26: §2 item 17 (the nightly rebuild is live), the §1a reels
 render fix, and new open items 20–21.
 
 > **Current state, verified 2026-09-26.** **105 approved listings**
@@ -730,6 +730,47 @@ profile, `applied_at` = now, so it cannot be claimed again. Guarded on the
 number matching (`phone_key`). Reason: our bug lost a verification the user
 had really completed.
 
+### Phase 2 — booking eligibility, live 2026-12-03 (`a3ad9f2`)
+The property page knows before the captcha whether the visitor can book
+(`src/lib/bookingEligibility.ts`, bog-payment's own rule) and offers the fix
+inline: verify / add phone (SMS modal, dates kept), log in (login modal;
+Google returns to the listing with dates via `src/lib/authReturn.ts`), or —
+for a saved non-Georgian number — "Contact us" (pre-filled contact form) /
+"Use a Georgian number". `PHONE_NOT_VERIFIED` and "already registered to
+another account" are translated (en/ka/ru). Owner-tested on a Vercel preview
+(Google return, signed-out notice, verified captcha, and the full
+unverified → SMS → captcha path) before merging.
+
+⚠️ The contact form behind "Contact us" posts to `readdy.ai/api/form/…` (the
+old site builder). Whether those messages reach the owner is unconfirmed.
+
+### Test-account changes — 2026-12-03 (owner-approved)
+The unverified-phone path was tested on the owner's spare Google account
+`afc57f99-21bf-4f44-be1e-98e1b97a7bec` (`bla…`, 0 bookings):
+- Before: the owner's number (ending 89), unverified.
+- For the test: a second owner number (`…128`, free on every account) set
+  unverified; the owner verified it through the widget (`phone_otps`
+  `804f9628` accepted; `a506ae78` sent, never entered). Both OTP rows since
+  marked consumed + applied, claimed_by `afc57f99`.
+- After: **no number, unverified** — the exact restore (number ending 89) is
+  refused by `enforce_unique_contact`, because that number is on two other
+  accounts; the owner chose to leave it empty. `…128` free again.
+- Reused 2026-12-04 to check the `/profile` display fix: `…128` set
+  unverified again for the check, then cleared again.
+
+### Finding: one number on several accounts
+The owner's number (ending 89) was on **3** profiles despite the uniqueness
+rule (`enforce_unique_contact`, `phone_key` = last 9 digits): the owner's
+main account (`043d2786…`, Google, verified, 22 bookings), the spare above,
+and `3e25d8a1-140f-4365-a808-8e6a936dbfe2` (`lek…`, Google, verified
+2026-06-04, 0 bookings). The duplicates predate the trigger or bypassed it.
+With another account on the number, `phone-otp` refuses to (re)verify it on
+any of them. Now 2 (the spare was cleared). `3e25d8a1` is untouched; whose
+it is is not established. Across all profiles (read 2026-12-04):
+**5 numbers are shared by 10 accounts** (`group by phone_key(phone) having
+count(*) > 1`). Not cleaned up; each needs a decision about which account
+keeps the number. §2 item 23.
+
 ### Still user-writable on `profiles`
 `role` and `email` are still writable by the user on their own row.
 **Nothing currently trusts `role`**: no RLS policy, SQL function or Edge
@@ -869,6 +910,9 @@ anything starts trusting it — §2 item 22.
     Harmless today because nothing trusts them; revoke them like
     `phone_verified` before anything does — e.g. an RLS policy or function
     checking `role = 'admin'` would be self-grantable.
+23. **5 phone numbers are on 10 accounts** (§1g). None of those accounts can
+    (re)verify the number while another holds it. Decide per number which
+    account keeps it; nothing was changed.
 
 ---
 
