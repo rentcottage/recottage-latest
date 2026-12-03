@@ -277,6 +277,28 @@ export const CLEANUP_DELETE_BATCH = 100;
  */
 export const REEL_NAME_RE = /^\d{4}-\d{2}-\d{2}-[a-z0-9]{8,32}\.mp4$/;
 
+/**
+ * Instagram copies of listing photos, centre-cropped to a ratio Instagram's
+ * feed accepts (4:5 to 1.91:1). Same bucket, same discipline as the reels:
+ * `ig-image-upload-url` mints one single-use signed upload URL for a path
+ * chosen HERE (`ig-crops/<UTC date>-<random>.jpg`, nothing from the request),
+ * and `reel-cleanup` deletes them after IG_IMAGE_RETENTION_DAYS. Instagram
+ * copies the image when the post is made, so a day later it is litter.
+ */
+export const IG_IMAGES_PREFIX = 'ig-crops';
+export const IG_IMAGE_RETENTION_DAYS = 2;
+export const IG_IMAGE_NAME_RE = /^\d{4}-\d{2}-\d{2}-[a-z0-9]{8,32}\.jpg$/;
+
+/**
+ * What reel-cleanup sweeps: exactly these prefixes, each with the one name
+ * shape and retention that belongs to it. A .jpg under reels/ or an .mp4
+ * under ig-crops/ matches neither rule and is never deleted.
+ */
+export const CLEANUP_RULES = [
+  { prefix: REELS_PREFIX, nameRe: REEL_NAME_RE, retentionDays: REEL_RETENTION_DAYS },
+  { prefix: IG_IMAGES_PREFIX, nameRe: IG_IMAGE_NAME_RE, retentionDays: IG_IMAGE_RETENTION_DAYS },
+] as const;
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -511,6 +533,18 @@ export function reelPath(now: Date, randomId: () => string): string {
   return `${REELS_PREFIX}/${name}`;
 }
 
+/**
+ * The object path for a new Instagram image: `ig-crops/<UTC date>-<random>.jpg`.
+ * Built exactly like reelPath() — clock and RNG only — and checked against
+ * IG_IMAGE_NAME_RE before use.
+ */
+export function igImagePath(now: Date, randomId: () => string): string {
+  const suffix = String(randomId()).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 32);
+  const name = `${isoDate(now)}-${suffix}.jpg`;
+  if (!IG_IMAGE_NAME_RE.test(name)) throw new HttpError(500, 'Request failed');
+  return `${IG_IMAGES_PREFIX}/${name}`;
+}
+
 /** 16 hex characters from the platform CSPRNG (Deno and Node both have it). */
 export function defaultRandomId(): string {
   const bytes = new Uint8Array(8);
@@ -531,13 +565,18 @@ export function defaultRandomId(): string {
  *      the safe failure here is to keep a file, not to delete one.
  */
 export function isExpiredReel(entry: Row, now: Date): boolean {
+  return isExpiredObject(entry, now, REEL_NAME_RE, REEL_RETENTION_DAYS);
+}
+
+/** The same three conditions, for any cleanup rule's name shape and retention. */
+export function isExpiredObject(entry: Row, now: Date, nameRe: RegExp, retentionDays: number): boolean {
   if (!entry || typeof entry !== 'object') return false;
   if (typeof entry.id !== 'string' || entry.id === '') return false;
   const name = typeof entry.name === 'string' ? entry.name : '';
-  if (!REEL_NAME_RE.test(name)) return false;
+  if (!nameRe.test(name)) return false;
   const created = Date.parse(String(entry.created_at ?? ''));
   if (!Number.isFinite(created)) return false;
-  return now.getTime() - created > REEL_RETENTION_DAYS * 86_400_000;
+  return now.getTime() - created > retentionDays * 86_400_000;
 }
 
 /**
@@ -774,40 +813,52 @@ const availableWeekend: Action = async (body, { db, now }) => {
  * already holds an object is refused by Storage, so a leaked URL cannot be
  * replayed to replace a published video.
  */
-const reelUploadUrl: Action = async (body, { db, now, randomId, storage }) => {
-  if (!storage) throw new HttpError(500, 'Request failed');
+/**
+ * One single-use signed upload URL, for a path `makePath` builds from the clock
+ * and RNG alone, for a listing that exists in the public view. Shared by
+ * reel-upload-url and ig-image-upload-url so the two cannot drift apart.
+ */
+function signedUploadAction(makePath: (now: Date, randomId: () => string) => string): Action {
+  return async (body, { db, now, randomId, storage }) => {
+    if (!storage) throw new HttpError(500, 'Request failed');
 
-  const listingId = asString(body.listing_id);
-  if (!listingId || !UUID_RE.test(listingId)) throw new HttpError(400, 'Invalid listing_id');
+    const listingId = asString(body.listing_id);
+    if (!listingId || !UUID_RE.test(listingId)) throw new HttpError(400, 'Invalid listing_id');
 
-  const { data, error } = await db.from(LISTINGS_VIEW).select('id').eq('id', listingId).limit(1);
-  if (error) throw new HttpError(500, 'Request failed');
-  if (!Array.isArray(data) || data.length === 0) throw new HttpError(400, 'Unknown listing');
+    const { data, error } = await db.from(LISTINGS_VIEW).select('id').eq('id', listingId).limit(1);
+    if (error) throw new HttpError(500, 'Request failed');
+    if (!Array.isArray(data) || data.length === 0) throw new HttpError(400, 'Unknown listing');
 
-  const path = reelPath(now(), randomId);
-  const bucket = storage.from(REELS_BUCKET);
-  const signed = await bucket.createSignedUploadUrl(path);
-  if (signed.error || !signed.data?.signedUrl) throw new HttpError(500, 'Request failed');
+    const path = makePath(now(), randomId);
+    const bucket = storage.from(REELS_BUCKET);
+    const signed = await bucket.createSignedUploadUrl(path);
+    if (signed.error || !signed.data?.signedUrl) throw new HttpError(500, 'Request failed');
 
-  const publicUrl = bucket.getPublicUrl(path).data?.publicUrl;
-  if (typeof publicUrl !== 'string' || publicUrl === '') throw new HttpError(500, 'Request failed');
+    const publicUrl = bucket.getPublicUrl(path).data?.publicUrl;
+    if (typeof publicUrl !== 'string' || publicUrl === '') throw new HttpError(500, 'Request failed');
 
-  return {
-    generated_at: now().toISOString(),
-    path,
-    upload_url: signed.data.signedUrl,
-    public_url: publicUrl,
-    expires_in: UPLOAD_URL_TTL_SECONDS,
+    return {
+      generated_at: now().toISOString(),
+      path,
+      upload_url: signed.data.signedUrl,
+      public_url: publicUrl,
+      expires_in: UPLOAD_URL_TTL_SECONDS,
+    };
   };
-};
+}
+
+const reelUploadUrl: Action = signedUploadAction(reelPath);
+const igImageUploadUrl: Action = signedUploadAction(igImagePath);
 
 /**
- * d) Delete reels older than REEL_RETENTION_DAYS.
+ * d) Delete expired reels (REEL_RETENTION_DAYS) and Instagram images
+ * (IG_IMAGE_RETENTION_DAYS) — the two CLEANUP_RULES and nothing else.
  *
- * Scoped three times over: `list` is asked for the `reels` prefix only, every
- * entry must satisfy isExpiredReel(), and the path handed to remove() is
- * rebuilt here as `reels/<name>` from a name that matched REEL_NAME_RE. There
- * is no code path in which a string from the request body reaches remove().
+ * Scoped three times over: `list` is asked for each rule's fixed prefix only,
+ * every entry must satisfy isExpiredObject() with THAT rule's name shape, and
+ * the path handed to remove() is rebuilt here as `<prefix>/<name>` from a name
+ * that matched it. There is no code path in which a string from the request
+ * body reaches list() or remove().
  */
 const reelCleanup: Action = async (_body, { now, storage }) => {
   if (!storage) throw new HttpError(500, 'Request failed');
@@ -816,18 +867,20 @@ const reelCleanup: Action = async (_body, { now, storage }) => {
 
   const doomed: string[] = [];
   let scanned = 0;
-  for (let page = 0; page < CLEANUP_MAX_PAGES; page++) {
-    const { data, error } = await bucket.list(REELS_PREFIX, {
-      limit: CLEANUP_PAGE_SIZE,
-      offset: page * CLEANUP_PAGE_SIZE,
-    });
-    if (error) throw new HttpError(500, 'Request failed');
-    const entries = (data ?? []) as Row[];
-    scanned += entries.length;
-    for (const entry of entries) {
-      if (isExpiredReel(entry, at)) doomed.push(`${REELS_PREFIX}/${entry.name}`);
+  for (const rule of CLEANUP_RULES) {
+    for (let page = 0; page < CLEANUP_MAX_PAGES; page++) {
+      const { data, error } = await bucket.list(rule.prefix, {
+        limit: CLEANUP_PAGE_SIZE,
+        offset: page * CLEANUP_PAGE_SIZE,
+      });
+      if (error) throw new HttpError(500, 'Request failed');
+      const entries = (data ?? []) as Row[];
+      scanned += entries.length;
+      for (const entry of entries) {
+        if (isExpiredObject(entry, at, rule.nameRe, rule.retentionDays)) doomed.push(`${rule.prefix}/${entry.name}`);
+      }
+      if (entries.length < CLEANUP_PAGE_SIZE) break;
     }
-    if (entries.length < CLEANUP_PAGE_SIZE) break;
   }
 
   let deleted = 0;
@@ -846,6 +899,7 @@ export const ACTIONS: Record<string, Action> = {
   'listings-for-social': listingsForSocial,
   'available-weekend': availableWeekend,
   'reel-upload-url': reelUploadUrl,
+  'ig-image-upload-url': igImageUploadUrl,
   'reel-cleanup': reelCleanup,
 };
 

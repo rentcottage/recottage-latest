@@ -20,6 +20,10 @@ import {
   DEFAULT_WEEKEND_COUNT,
   MAX_AVAILABILITY_CHECKS,
   MAX_LISTINGS,
+  CLEANUP_RULES,
+  IG_IMAGE_NAME_RE,
+  IG_IMAGE_RETENTION_DAYS,
+  IG_IMAGES_PREFIX,
   REEL_NAME_RE,
   REEL_RETENTION_DAYS,
   REELS_BUCKET,
@@ -35,6 +39,8 @@ import {
   defaultRandomId,
   displayName,
   epochDay,
+  igImagePath,
+  isExpiredObject,
   isExpiredReel,
   isStayUnavailable,
   isoFromEpochDay,
@@ -382,9 +388,9 @@ test('ROUTING GET → 405, unknown action → 400, bad JSON → 400', async () =
   assert.equal(h.db.calls.length, 0, 'no action ran');
 });
 
-test('ROUTING the whitelist holds exactly the five actions', () => {
+test('ROUTING the whitelist holds exactly the six actions', () => {
   assert.deepEqual(Object.keys(ACTIONS).sort(), [
-    'available-weekend', 'listings-for-social', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
+    'available-weekend', 'ig-image-upload-url', 'listings-for-social', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
   ]);
 });
 
@@ -702,6 +708,8 @@ function assertNoPii(text: string, body: Row, label: string, opts: { allowListin
         // run of hex digits inside it is not a phone number. (The fake RNG in
         // this file deliberately yields one that would read as one.)
         .replace(/reels\/\d{4}-\d{2}-\d{2}-[a-z0-9]+\.mp4/gi, '')
+        // The same for an Instagram image name under ig-crops/.
+        .replace(/ig-crops\/\d{4}-\d{2}-\d{2}-[a-z0-9]+\.jpg/gi, '')
         .replace(/\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z?)?/g, '')
         .replace(new RegExp(UUID.source, 'gi'), '');
       assert.equal(PHONE_SHAPED.test(scannable), false, `${label}: phone-shaped string at ${path}`);
@@ -726,6 +734,9 @@ test('PII no action and no error path leaks contact data, a booking id or a user
     { label: 'reel-upload-url', body: { action: 'reel-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' } },
     { label: 'reel-upload-url (bad id)', body: { action: 'reel-upload-url', listing_id: 'nope' } },
     { label: 'reel-upload-url (unknown listing)', body: { action: 'reel-upload-url', listing_id: '99990000-2222-4222-8222-333333333333' } },
+    { label: 'ig-image-upload-url', body: { action: 'ig-image-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' } },
+    { label: 'ig-image-upload-url (bad id)', body: { action: 'ig-image-upload-url', listing_id: 'nope' } },
+    { label: 'ig-image-upload-url (unknown listing)', body: { action: 'ig-image-upload-url', listing_id: '99990000-2222-4222-8222-333333333333' } },
     { label: 'reel-cleanup', body: { action: 'reel-cleanup' } },
     { label: 'bad min_photos', body: { action: 'listings-for-social', min_photos: -1 } },
     { label: 'unauthorized', body: { action: 'weekly-report' }, headers: { 'x-n8n-secret': 'wrong' } },
@@ -825,6 +836,7 @@ test('SOURCES no action ever queries a base table — only the two PII-free view
     { action: 'available-weekend' },
     { action: 'available-weekend', count: 10, category: 'Mountain', region: 'Batumi', min_photos: 2 },
     { action: 'reel-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' },
+    { action: 'ig-image-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' },
   ];
   for (const body of bodies) {
     const h = harness();
@@ -845,7 +857,8 @@ test('SOURCES no action ever queries a base table — only the two PII-free view
   }
   // Only available-weekend may call an RPC at all.
   for (const body of [{ action: 'weekly-report' }, { action: 'listings-for-social' },
-    { action: 'reel-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' }, { action: 'reel-cleanup' }]) {
+    { action: 'reel-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' },
+    { action: 'ig-image-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' }, { action: 'reel-cleanup' }]) {
     const h = harness();
     await h.call(body);
     assert.deepEqual(h.db.rpcCalls, [], `${JSON.stringify(body)} called an RPC`);
@@ -864,17 +877,18 @@ test('SOURCES no action ever touches a bucket other than social-videos', async (
     { action: 'listings-for-social' },
     { action: 'available-weekend' },
     { action: 'reel-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' },
+    { action: 'ig-image-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' },
     { action: 'reel-cleanup' },
   ];
   for (const body of bodies) {
     const h = harness();
-    h.storage.objects = [storedReel(`2026-09-01-${'a'.repeat(16)}.mp4`, 30)];
+    h.storage.objects = [storedReel(`2026-09-01-${'a'.repeat(16)}.mp4`, 30), storedReel(`2026-09-01-${'b'.repeat(16)}.jpg`, 30, 'ig-crops')];
     await h.call(body);
     for (const b of h.storage.buckets) {
       assert.equal(b, REELS_BUCKET, `${JSON.stringify(body)} reached bucket ${b}`);
     }
     for (const path of [...h.storage.signed, ...h.storage.removed]) {
-      assert.ok(path.startsWith(`${REELS_PREFIX}/`), `${JSON.stringify(body)} touched ${path}`);
+      assert.ok(path.startsWith(`${REELS_PREFIX}/`) || path.startsWith(`${IG_IMAGES_PREFIX}/`), `${JSON.stringify(body)} touched ${path}`);
     }
   }
 });
@@ -1127,9 +1141,9 @@ test('CLEANUP never touches an object outside reels/', async () => {
 
   assert.equal(r.body.deleted, 1);
   assert.deepEqual(h.storage.removed, [`reels/2026-09-01-${'a'.repeat(16)}.mp4`]);
-  // The prefix was pinned on the way in, too.
+  // The prefixes were pinned on the way in, too: the two rules' and no other.
   assert.ok(h.storage.listed.length > 0);
-  for (const l of h.storage.listed) assert.equal(l.prefix, REELS_PREFIX);
+  for (const l of h.storage.listed) assert.ok([REELS_PREFIX, IG_IMAGES_PREFIX].includes(l.prefix), l.prefix);
   assert.deepEqual(h.storage.buckets, [REELS_BUCKET]);
 });
 
@@ -1182,7 +1196,7 @@ test('CLEANUP pages through a full bucket and stops when a page is short', async
 
   assert.equal(r.body.scanned, total);
   assert.equal(r.body.deleted, total);
-  assert.deepEqual(h.storage.listed.map((l) => l.offset),
+  assert.deepEqual(h.storage.listed.filter((l) => l.prefix === REELS_PREFIX).map((l) => l.offset),
     [0, CLEANUP_PAGE_SIZE, CLEANUP_PAGE_SIZE * 2]);
   assert.equal(h.storage.removed.length, total);
   assert.equal(h.storage.objects.length, 0);
@@ -1707,4 +1721,119 @@ test('WEEKEND the log line carries the action and a count, never a date or an id
   await h.call({ action: 'available-weekend', count: 2 });
   assert.ok(h.logs.includes('ok {"action":"available-weekend","returned":2}'), h.logs.join('\n'));
   assert.equal(h.logs.join('\n').includes(SECRET), false);
+});
+
+
+// ── ig-image-upload-url (the image twin of reel-upload-url) ─────────────────
+
+const IMG_PATH = `ig-crops/2026-09-18-${RANDOM_ID}.jpg`;
+
+test('IMGUP returns upload_url, public_url and path for a known listing, under ig-crops/', async () => {
+  const h = harness();
+  const r = await h.call({ action: 'ig-image-upload-url', listing_id: LISTING_ID });
+  assert.equal(r.status, 200);
+  assert.deepEqual(Object.keys(r.body).sort(), ['expires_in', 'generated_at', 'path', 'public_url', 'upload_url']);
+  assert.equal(r.body.path, IMG_PATH);
+  assert.equal(r.body.expires_in, UPLOAD_URL_TTL_SECONDS);
+  assert.ok(r.body.public_url.endsWith(`/object/public/${REELS_BUCKET}/${IMG_PATH}`));
+  assert.ok(r.body.upload_url.includes(`/object/upload/sign/${REELS_BUCKET}/${IMG_PATH}`));
+  assert.deepEqual(h.storage.buckets, [REELS_BUCKET]);
+  assert.deepEqual(h.storage.signed, [IMG_PATH]);
+  assert.deepEqual(h.storage.removed, []);
+  assert.deepEqual(h.storage.listed, []);
+});
+
+test('IMGUP the path is chosen server-side: nothing in the body can influence it', async () => {
+  const attempts: Row[] = [
+    { path: '../avatars/evil.jpg' }, { path: 'reels/evil.mp4' }, { path: 'ig-crops/../../property-photos/x.jpg' },
+    { filename: 'evil.jpg' }, { name: 'evil' }, { ext: 'mp4' }, { prefix: 'reels' }, { prefix: 'property-photos' },
+    { bucket: 'property-photos' }, { upload_url: 'https://evil.test/' }, { date: '1999-01-01' }, { random: 'deadbeef' },
+    { kind: 'reel' }, { content_type: 'text/html' },
+  ];
+  for (const extra of attempts) {
+    const h = harness();
+    const r = await h.call({ action: 'ig-image-upload-url', listing_id: LISTING_ID, ...extra });
+    assert.equal(r.status, 200, JSON.stringify(extra));
+    assert.equal(r.body.path, IMG_PATH, `body ${JSON.stringify(extra)} changed the path`);
+    assert.deepEqual(h.storage.signed, [IMG_PATH], `body ${JSON.stringify(extra)} was signed`);
+    assert.deepEqual(h.storage.buckets, [REELS_BUCKET]);
+  }
+});
+
+test('IMGUP the signed URL is for one flat .jpg name under ig-crops/ and no other', async () => {
+  const h = harness();
+  const r = await h.call({ action: 'ig-image-upload-url', listing_id: LISTING_ID });
+  assert.equal(h.storage.signed.length, 1);
+  const [prefix, ...rest] = h.storage.signed[0].split('/');
+  assert.equal(prefix, IG_IMAGES_PREFIX);
+  assert.equal(rest.length, 1, 'one flat segment under ig-crops/');
+  assert.ok(IG_IMAGE_NAME_RE.test(rest[0]), `${rest[0]} is not an image name`);
+  assert.ok(!REEL_NAME_RE.test(rest[0]), 'an image name is never a reel name');
+  assert.ok(r.body.upload_url.includes(h.storage.signed[0]));
+});
+
+test('IMGUP igImagePath is date + random only, and rejects a suffix that would escape', () => {
+  const day = new Date('2026-01-05T23:59:59.000Z');
+  assert.equal(igImagePath(day, () => 'abcdef0123456789'), 'ig-crops/2026-01-05-abcdef0123456789.jpg');
+  assert.equal(igImagePath(day, () => '../../Evil/Path'), 'ig-crops/2026-01-05-evilpath.jpg', 'everything but [a-z0-9] is stripped');
+  assert.throws(() => igImagePath(day, () => '..'), /Request failed/, 'a suffix that strips to nothing is refused');
+  assert.throws(() => igImagePath(day, () => 'abc'), /Request failed/, 'too short to be a random id');
+});
+
+test('IMGUP a malformed or unknown listing_id gets no URL, and a bad one never reaches the database', async () => {
+  for (const bad of [undefined, '', 'nope', '11110000-2222-4222-8222', `${LISTING_ID}x`, 42, ['x']]) {
+    const h = harness();
+    const r = await h.call({ action: 'ig-image-upload-url', listing_id: bad });
+    assert.equal(r.status, 400, JSON.stringify(bad));
+    assert.deepEqual(h.db.calls, [], `${JSON.stringify(bad)} reached the database`);
+    assert.deepEqual(h.storage.signed, []);
+  }
+  const h = harness();
+  const r = await h.call({ action: 'ig-image-upload-url', listing_id: '99990000-2222-4222-8222-333333333333' });
+  assert.equal(r.status, 400);
+  assert.deepEqual(h.storage.signed, []);
+});
+
+test('IMGUP a storage failure is a generic 500 that echoes nothing, and no storage fails closed', async () => {
+  const h = harness();
+  h.storage.failSign = true;
+  const r = await h.call({ action: 'ig-image-upload-url', listing_id: LISTING_ID });
+  assert.equal(r.status, 500);
+  assert.deepEqual(r.body, { error: 'Request failed' });
+});
+
+// ── reel-cleanup sweeps ig-crops/ too ───────────────────────────────────────
+
+test('CLEANUP deletes Instagram images strictly older than two days, under ig-crops/ only', async () => {
+  assert.equal(IG_IMAGE_RETENTION_DAYS, 2);
+  const h = harness();
+  h.storage.objects = [
+    storedReel(`2026-09-18-${'a'.repeat(16)}.jpg`, 0, 'ig-crops'),
+    storedReel(`2026-09-16-${'b'.repeat(16)}.jpg`, 1.99, 'ig-crops'),
+    storedReel(`2026-09-16-${'c'.repeat(16)}.jpg`, 2, 'ig-crops'),          // exactly 2 d: kept
+    storedReel(`2026-09-15-${'d'.repeat(16)}.jpg`, 2.01, 'ig-crops'),
+    storedReel(`2026-09-15-${'e'.repeat(16)}.jpg`, 2.5, 'reels'),            // a .jpg under reels/: not a reel
+    storedReel(`2026-09-15-${'f'.repeat(16)}.mp4`, 9, 'ig-crops'),           // an .mp4 under ig-crops/: not an image
+    storedReel(`2026-09-15-${'g'.repeat(16)}.jpg`, 9, 'property-photos'),    // elsewhere
+    storedReel(`2026-09-15-${'h'.repeat(16)}.jpg`, 9, 'ig-crops/nested'),    // nested
+    storedReel(`2026-09-15-${'i'.repeat(16)}.mp4`, 3.5),                     // an old reel: still swept
+  ];
+  const r = await h.call({ action: 'reel-cleanup' });
+  assert.equal(r.status, 200);
+  assert.deepEqual(h.storage.removed.sort(), [
+    `ig-crops/2026-09-15-${'d'.repeat(16)}.jpg`,
+    `reels/2026-09-15-${'i'.repeat(16)}.mp4`,
+  ]);
+  assert.equal(r.body.deleted, 2);
+  assert.deepEqual([...new Set(h.storage.listed.map((l) => l.prefix))].sort(), [IG_IMAGES_PREFIX, REELS_PREFIX].sort());
+  assert.deepEqual(CLEANUP_RULES.map((c) => c.prefix), [REELS_PREFIX, IG_IMAGES_PREFIX]);
+});
+
+test('CLEANUP isExpiredObject applies the rule it is given and nothing looser', () => {
+  const old = { id: 'x', name: `2026-09-01-${'a'.repeat(16)}.jpg`, created_at: new Date(NOW.getTime() - 30 * 86_400_000).toISOString() };
+  assert.equal(isExpiredObject(old, NOW, IG_IMAGE_NAME_RE, 2), true);
+  assert.equal(isExpiredObject(old, NOW, REEL_NAME_RE, 3), false, 'a .jpg is not reel-shaped');
+  assert.equal(isExpiredObject({ ...old, name: `../${old.name}` }, NOW, IG_IMAGE_NAME_RE, 2), false);
+  assert.equal(isExpiredObject({ ...old, id: null }, NOW, IG_IMAGE_NAME_RE, 2), false);
+  assert.equal(isExpiredObject({ ...old, created_at: 'soon' }, NOW, IG_IMAGE_NAME_RE, 2), false);
 });

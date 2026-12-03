@@ -137,14 +137,15 @@ URL. n8n publishes the resulting public URL and later calls cleanup.
 URL, for one object path the edge function chose, valid two hours, refused if an
 object already exists (no upsert).
 
-### `n8n-data` v8 — five actions
+### `n8n-data` v8 — six actions (`ig-image-upload-url` added 2026-12-03)
 
 | Action | Added | What it does |
 |---|---|---|
 | `weekly-report` | earlier | aggregates from `marketing_weekly_stats` |
 | `listings-for-social` | earlier | rotating listing picks from `public_properties` |
 | `reel-upload-url` | **2026-09-20** | `{listing_id}` → `{upload_url, public_url, path, expires_in, generated_at}` |
-| `reel-cleanup` | **2026-09-20** | deletes reels older than 3 days → `{deleted, scanned, generated_at}` |
+| `ig-image-upload-url` | **2026-12-03** | `{listing_id}` → single-use signed upload URL for `social-videos/ig-crops/<date>-<random>.jpg` (path chosen by the function, same code as `reel-upload-url`): the Instagram copy of a photo outside 4:5–1.91:1, centre-cropped by rentcottage-reels → `{path, upload_url, public_url, expires_in, generated_at}`. Bucket `social-videos` allows `image/jpeg` since then (migration `20261203140000`). |
+| `reel-cleanup` | **2026-09-20**, widened 2026-12-03 | deletes reels (`reels/*.mp4`) older than 3 days and Instagram images (`ig-crops/*.jpg`) older than 2 → `{deleted, scanned, generated_at}` |
 | `available-weekend` | **2026-09-21** | cottages still free for the coming weekend — see §1d |
 
 `listings-for-social` also gained, across this cycle:
