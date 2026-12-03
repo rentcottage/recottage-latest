@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import HCaptchaLib from '@hcaptcha/react-hcaptcha';
-import { signUpWithEmail, signInWithGoogle, checkRegistrationAvailability, EMAIL_TAKEN_MESSAGE, PHONE_TAKEN_MESSAGE } from '../../hooks/useAuth';
-import { normalizeGeoPhone, formatGeoPhone, sendPhoneOtp, verifyPhoneOtp } from '../../lib/otp';
+import { signUpWithEmail, signInWithGoogle, checkRegistrationAvailability, EMAIL_TAKEN_MESSAGE } from '../../hooks/useAuth';
+import { normalizeGeoPhone, formatGeoPhone, sendPhoneOtp, verifyPhoneOtp, isPhoneTakenError } from '../../lib/otp';
 import SEO from '../../components/feature/SEO';
 import PasswordInput from '../../components/ui/PasswordInput';
 import { useApprovedCount } from '../../hooks/useApprovedCount';
@@ -77,7 +77,7 @@ export default function RegisterPage() {
       // send one — and the visitor hears the real problem immediately.
       const { emailTaken, phoneTaken } = await checkRegistrationAvailability(form.email, normalized);
       if (emailTaken) { setError(EMAIL_TAKEN_MESSAGE); return; }
-      if (phoneTaken) { setError(PHONE_TAKEN_MESSAGE); return; }
+      if (phoneTaken) { setError(t('account.phoneVerifyModal.phoneTakenError')); return; }
 
       const { ok, error: sendErr } = await sendPhoneOtp(normalized);
       if (!ok) {
@@ -154,7 +154,7 @@ export default function RegisterPage() {
         claimToken,
       );
       if (err) {
-        setOtpError(err);
+        setOtpError(isPhoneTakenError(err) ? t('account.phoneVerifyModal.phoneTakenError') : err);
         captchaRef.current?.resetCaptcha();
         setCaptchaToken('');
         return;

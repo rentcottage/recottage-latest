@@ -9,7 +9,7 @@ import {
   sendPasswordReset,
 } from '../../hooks/useAuth';
 import { FEATURE_FLAGS } from '../../lib/featureFlags';
-import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone } from '../../lib/otp';
+import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone, isPhoneTakenError } from '../../lib/otp';
 import { useT } from '../../i18n';
 import PasswordInput from '../ui/PasswordInput';
 
@@ -293,6 +293,8 @@ export default function AuthModals({
         setOtpError(
           error === 'User already registered'
             ? t('account.authModals.emailAlreadyRegisteredError')
+            : isPhoneTakenError(error)
+            ? t('account.phoneVerifyModal.phoneTakenError')
             : error,
         );
         return;

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import Header from '../../components/feature/Header';
 import Footer from '../../components/feature/Footer';
@@ -6,6 +6,10 @@ import PropertyReviews from './components/PropertyReviews';
 import PropertyGallery from './components/PropertyGallery';
 import PropertyActivities from './components/PropertyActivities';
 import BookingWidget from './components/BookingWidget';
+import PhoneVerifyModal from '../../components/feature/PhoneVerifyModal';
+import AuthModals from '../../components/feature/AuthModals';
+import ContactModal from '../../components/feature/ContactModal';
+import { rememberAuthReturn, forgetAuthReturn } from '../../lib/authReturn';
 import SEO from '../../components/feature/SEO';
 import { supabase } from '../../lib/supabase';
 import { FEATURE_FLAGS } from '../../lib/featureFlags';
@@ -18,6 +22,9 @@ import { localizePlace } from '../../lib/locationNormalizer';
 import { localizeHostName } from '../../lib/hostNames';
 import { isStayUnavailable, parseUnavailableRanges, type UnavailableRange } from '../../lib/availability';
 import { buildListingSchema } from '../../lib/listingSchema';
+import { eligibilityFor, type BookingEligibility } from '../../lib/bookingEligibility';
+import { normalizeGeoPhone, formatGeoPhone } from '../../lib/otp';
+import { ensurePhoneVerification } from '../../hooks/useAuth';
 
 const BOOKING_FN_URL = 'https://fkjkyzpunatzkovqxyzp.supabase.co/functions/v1/bog-payment?action=create-order';
 
@@ -57,7 +64,14 @@ export default function PropertyDetail() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState<'idle' | 'success' | 'error' | 'unauthenticated'>('idle');
   const [bookingError, setBookingError] = useState<string>('');
-  const [bookingErrorCode, setBookingErrorCode] = useState<'phone_required' | null>(null);
+  const [bookingErrorCode, setBookingErrorCode] = useState<'phone_unverified' | null>(null);
+  // Can this visitor book? Known before they pick dates or solve the captcha.
+  const [eligibility, setEligibility] = useState<BookingEligibility>({ status: 'checking' });
+  const [eligibilityUserId, setEligibilityUserId] = useState('');
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  const [phoneJustVerified, setPhoneJustVerified] = useState(false);
+  const [authView, setAuthView] = useState<'login' | 'signup' | null>(null);
+  const [contactPrefill, setContactPrefill] = useState<{ subject: string; message: string } | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<'pay_now' | 'pay_at_property'>('pay_at_property');
   const [showFullDesc, setShowFullDesc] = useState(false);
   const [showAllAmenities, setShowAllAmenities] = useState(false);
@@ -117,6 +131,105 @@ export default function PropertyDetail() {
     });
     return () => { cancelled = true; sub.subscription.unsubscribe(); };
   }, []);
+
+  // Booking eligibility — the same rule bog-payment applies at the end
+  // (profiles.phone_verified), checked as soon as the page knows who is here
+  // and again whenever they sign in or out. A failed read falls back to
+  // "eligible": the server still decides, and its refusal is handled below.
+  // Same auth-lock rule as above: defer the query out of the callback.
+  const eligibilitySeq = useRef(0);
+  const refreshEligibility = useCallback(async (userId: string | null) => {
+    const seq = ++eligibilitySeq.current;
+    if (!userId) {
+      setEligibilityUserId('');
+      setEligibility(eligibilityFor(false, null, normalizeGeoPhone));
+      return;
+    }
+    setEligibilityUserId(userId);
+    // Redeems a signup verification not yet applied to the profile (cheap no-op otherwise).
+    await ensurePhoneVerification(userId).catch(() => false);
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('phone, phone_verified')
+      .eq('id', userId)
+      .maybeSingle();
+    if (seq !== eligibilitySeq.current) return; // a newer check started
+    setEligibility(error ? { status: 'eligible' } : eligibilityFor(true, data, normalizeGeoPhone));
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!cancelled) void refreshEligibility(session?.user?.id ?? null);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED') return;
+      const userId = session?.user?.id ?? null;
+      setTimeout(() => {
+        if (cancelled) return;
+        if (userId) {
+          setAuthView(null);
+          // Signed in without leaving the page (email login): the dates are
+          // still here, so the OAuth return target is not needed.
+          forgetAuthReturn();
+        }
+        void refreshEligibility(userId);
+      }, 0);
+    });
+    // Verified in some other modal on this page (ProfileCompletionGate's).
+    const onVerified = () => {
+      supabase.auth.getSession().then(({ data: { session } }) => {
+        if (cancelled || !session?.user) return;
+        setPhoneJustVerified(true);
+        void refreshEligibility(session.user.id);
+      });
+    };
+    window.addEventListener('rc:phone-verified', onVerified);
+    return () => {
+      cancelled = true;
+      sub.subscription.unsubscribe();
+      window.removeEventListener('rc:phone-verified', onVerified);
+    };
+  }, [refreshEligibility]);
+
+  // Log in from the widget. Email login stays on this page; Google/Facebook
+  // leave it, so remember the listing, dates and guests for /auth/callback.
+  const openLoginFromWidget = () => {
+    if (property?.id) rememberAuthReturn({ propertyId: String(property.id), checkIn, checkOut, guests });
+    setAuthView('login');
+  };
+  const closeAuth = () => {
+    forgetAuthReturn();
+    setAuthView(null);
+  };
+
+  // "Contact us" for a number the SMS gateway cannot reach: the contact form,
+  // pre-filled with this listing and the chosen dates.
+  const openContactFromWidget = () => {
+    if (!property) return;
+    const vars = {
+      title: String(property.title ?? ''),
+      url: `${window.location.origin}/property/${property.id}`,
+      checkIn,
+      checkOut,
+      guests,
+    };
+    setContactPrefill({
+      subject: t('property.booking.contactSubject', vars),
+      message: checkIn && checkOut
+        ? t('property.booking.contactMessage', vars)
+        : t('property.booking.contactMessageNoDates', vars),
+    });
+  };
+
+  const handlePhoneVerified = useCallback(() => {
+    setVerifyOpen(false);
+    setPhoneJustVerified(true);
+    setSubmitStatus('idle');
+    setBookingError('');
+    setBookingErrorCode(null);
+    void refreshEligibility(eligibilityUserId || null);
+  }, [eligibilityUserId, refreshEligibility]);
 
   useEffect(() => {
     async function loadProperty() {
@@ -339,6 +452,12 @@ export default function PropertyDetail() {
 
     setBookingErrorCode(null);
 
+    // The widget only offers Book once the visitor can book; this is the
+    // backstop if the state changed under it.
+    if (eligibility.status === 'signed_out') { openLoginFromWidget(); return; }
+    if (eligibility.status === 'phone_unverified' && !eligibility.georgian) { openContactFromWidget(); return; }
+    if (eligibility.status === 'phone_missing' || eligibility.status === 'phone_unverified') { setVerifyOpen(true); return; }
+
     if (!bookingCaptchaToken) {
       setSubmitStatus('error');
       setBookingError(t('property.detail.captchaRequired'));
@@ -358,21 +477,6 @@ export default function PropertyDetail() {
     const { data: { session } } = await supabase.auth.getSession();
     if (!session?.user) {
       setSubmitStatus('unauthenticated');
-      return;
-    }
-
-    // Check if user has a phone number saved — required before booking
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('phone')
-      .eq('id', session.user.id)
-      .maybeSingle();
-
-    const hasPhone = profile?.phone && profile.phone.trim().length > 0;
-    if (!hasPhone) {
-      setSubmitStatus('error');
-      setBookingErrorCode('phone_required');
-      setBookingError(t('property.detail.phoneRequired'));
       return;
     }
 
@@ -440,6 +544,17 @@ export default function PropertyDetail() {
           setBookingError(t('property.detail.datesJustBooked'));
           setSubmitStatus('error');
           setBookingCaptchaToken('');
+          return;
+        }
+        // The server's phone check (profiles.phone_verified). Normally caught
+        // when the widget opened; this covers a state change in between.
+        // Nothing was created or charged.
+        if (response.status === 403 && errMsg === 'PHONE_NOT_VERIFIED') {
+          setBookingErrorCode('phone_unverified');
+          setBookingError(t('property.detail.phoneNotVerified'));
+          setSubmitStatus('error');
+          setBookingCaptchaToken('');
+          void refreshEligibility(session.user.id);
           return;
         }
         console.error('[handleBooking] Backend error:', errMsg);
@@ -876,6 +991,11 @@ export default function PropertyDetail() {
               corporateMode={!!corporateId}
               corporateClientName={corporateClientName}
               onCorporateClientNameChange={setCorporateClientName}
+              eligibility={eligibility}
+              onVerifyPhone={() => setVerifyOpen(true)}
+              onLogIn={openLoginFromWidget}
+              onContact={openContactFromWidget}
+              phoneJustVerified={phoneJustVerified}
             />
           </div>
         </div>
@@ -883,6 +1003,38 @@ export default function PropertyDetail() {
 
       {/* Footer — shared component (owns Contact + Cancellation modals) */}
       <Footer />
+
+      {/* Inline fixes from the booking widget. Both keep the page — and the
+          chosen dates and guests — exactly as they are. */}
+      <PhoneVerifyModal
+        open={verifyOpen && !!eligibilityUserId}
+        userId={eligibilityUserId}
+        initialPhone={(() => {
+          // A number the gateway cannot reach is not offered again: "Use a
+          // Georgian number" starts from an empty field.
+          if (eligibility.status !== 'phone_unverified' || !eligibility.georgian) return '';
+          const n = normalizeGeoPhone(eligibility.phone);
+          return n ? formatGeoPhone(n) : eligibility.phone;
+        })()}
+        title={t('property.booking.verifyModalTitle')}
+        reason={t('property.booking.verifyModalReason')}
+        onVerified={handlePhoneVerified}
+        onClose={() => setVerifyOpen(false)}
+      />
+      <AuthModals
+        showLogin={authView === 'login'}
+        showSignup={authView === 'signup'}
+        onCloseLogin={closeAuth}
+        onCloseSignup={closeAuth}
+        onSwitchToSignup={() => setAuthView('signup')}
+        onSwitchToLogin={() => setAuthView('login')}
+      />
+      <ContactModal
+        isOpen={contactPrefill !== null}
+        onClose={() => setContactPrefill(null)}
+        initialSubject={contactPrefill?.subject}
+        initialMessage={contactPrefill?.message}
+      />
     </div>
   );
 }

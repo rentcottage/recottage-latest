@@ -31,6 +31,16 @@ export function normalizeGeoPhone(input: string): string | null {
   return /^995\d{9}$/.test(d) ? d : null;
 }
 
+/**
+ * True for the "number already belongs to another account" refusal, from the
+ * phone-otp function (409) or from the signup pre-check (PHONE_TAKEN_MESSAGE in
+ * useAuth). Both arrive as English text; callers show the translation
+ * account.phoneVerifyModal.phoneTakenError instead.
+ */
+export function isPhoneTakenError(message: string | null | undefined): boolean {
+  return !!message && /already registered to another account/i.test(message);
+}
+
 /** Pretty form: +995 555 12 34 56 */
 export function formatGeoPhone(normalized: string): string {
   const m = /^995(\d{3})(\d{2})(\d{2})(\d{2})$/.exec(normalized);

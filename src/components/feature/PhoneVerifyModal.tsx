@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone } from '../../lib/otp';
+import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone, isPhoneTakenError } from '../../lib/otp';
 import { useT } from '../../i18n';
 
 interface Props {
@@ -104,9 +104,13 @@ export default function PhoneVerifyModal({
     try {
       const v = await verifyPhoneOtp(sentTo, code, userId);
       if (!v.ok) {
+        if (isPhoneTakenError(v.error)) { setError(t('account.phoneVerifyModal.phoneTakenError')); return; }
         setError(v.remaining != null ? `${v.error} ${plural('account.phoneVerifyModal.attemptsLeftCount', v.remaining)}` : (v.error ?? t('account.phoneVerifyModal.invalidCodeError')));
         return;
       }
+      // Lets any page that shows booking eligibility refresh it, whichever
+      // modal did the verifying (e.g. ProfileCompletionGate's, on a listing).
+      window.dispatchEvent(new CustomEvent('rc:phone-verified'));
       onVerified(sentTo);
     } finally {
       setLoading(false);

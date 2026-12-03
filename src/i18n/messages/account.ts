@@ -405,6 +405,7 @@ export const accountEn = {
   },
 
   phoneVerifyModal: {
+    phoneTakenError: 'This phone number is already registered to another account. Please use a different number.',
     defaultTitle: 'Verify your phone',
     validPhoneError: 'Please enter a valid Georgian phone number (e.g. +995 555 12 34 56).',
     sendCodeFailedError: 'Could not send the code. Please try again.',
@@ -1025,6 +1026,7 @@ export const accountKa: AccountNs = {
   },
 
   phoneVerifyModal: {
+    phoneTakenError: 'ეს ტელეფონის ნომერი უკვე რეგისტრირებულია სხვა ანგარიშზე. გთხოვთ, გამოიყენოთ სხვა ნომერი.',
     defaultTitle: 'დაადასტურეთ თქვენი ტელეფონი',
     validPhoneError: 'გთხოვთ, შეიყვანოთ სწორი ქართული ტელეფონის ნომერი (მაგ. +995 555 12 34 56).',
     sendCodeFailedError: 'კოდის გაგზავნა ვერ მოხერხდა. გთხოვთ, სცადოთ თავიდან.',
@@ -1643,6 +1645,7 @@ export const accountRu: AccountNs = {
   },
 
   phoneVerifyModal: {
+    phoneTakenError: 'Этот номер телефона уже привязан к другому аккаунту. Пожалуйста, используйте другой номер.',
     defaultTitle: 'Подтвердите ваш телефон',
     validPhoneError: 'Пожалуйста, введите корректный грузинский номер телефона (напр. +995 555 12 34 56).',
     sendCodeFailedError: 'Не удалось отправить код. Пожалуйста, попробуйте снова.',

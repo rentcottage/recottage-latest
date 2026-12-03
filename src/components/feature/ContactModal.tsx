@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useT } from '../../i18n';
 
 interface ContactModalProps {
   isOpen: boolean;
   onClose: () => void;
+  /** Pre-filled each time the modal opens (the booking widget's "Contact us"). */
+  initialSubject?: string;
+  initialMessage?: string;
 }
 
-export default function ContactModal({ isOpen, onClose }: ContactModalProps) {
+export default function ContactModal({ isOpen, onClose, initialSubject, initialMessage }: ContactModalProps) {
   const { t } = useT();
   const [activeTab, setActiveTab] = useState('form');
   const [formData, setFormData] = useState({
@@ -17,6 +20,16 @@ export default function ContactModal({ isOpen, onClose }: ContactModalProps) {
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState<'idle' | 'success' | 'error'>('idle');
+
+  useEffect(() => {
+    if (!isOpen || (initialSubject === undefined && initialMessage === undefined)) return;
+    setActiveTab('form');
+    setFormData((prev) => ({
+      ...prev,
+      subject: initialSubject ?? prev.subject,
+      message: (initialMessage ?? prev.message).slice(0, 500),
+    }));
+  }, [isOpen, initialSubject, initialMessage]);
 
   const handleInputChange = (field: string, value: string) => {
     setFormData(prev => ({ ...prev, [field]: value }));

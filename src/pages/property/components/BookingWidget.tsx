@@ -3,6 +3,8 @@ import HCaptchaLib from '@hcaptcha/react-hcaptcha';
 import { FEATURE_FLAGS } from '@/lib/featureFlags';
 import { useT } from '@/i18n';
 import { offerLabel, offerWindowParts, stayInWindow, type WidgetOffer } from '@/lib/hostOffers';
+import { needsAction, type BookingEligibility } from '@/lib/bookingEligibility';
+import { formatGeoPhone, normalizeGeoPhone } from '@/lib/otp';
 
 const HCAPTCHA_SITE_KEY = '7c3ed03a-c4f2-4bd4-8bda-e8a291bc5ede';
 
@@ -46,7 +48,7 @@ interface BookingWidgetProps {
   isSubmitting: boolean;
   submitStatus: 'idle' | 'success' | 'error' | 'unauthenticated';
   bookingError: string;
-  bookingErrorCode?: 'phone_required' | null;
+  bookingErrorCode?: 'phone_unverified' | null;
   paymentMethod: 'pay_now' | 'pay_at_property';
   onPaymentMethodChange: (v: 'pay_now' | 'pay_at_property') => void;
   onBook: () => void;
@@ -73,6 +75,19 @@ interface BookingWidgetProps {
   /** Client name override used for agency bookings (the host sees this as the guest). */
   corporateClientName?: string;
   onCorporateClientNameChange?: (v: string) => void;
+  /**
+   * Can this visitor book? Decided when the page opens, so the captcha and the
+   * Book button only appear once they can — see src/lib/bookingEligibility.ts.
+   */
+  eligibility: BookingEligibility;
+  /** Opens the SMS verification inline; dates and guests are kept. */
+  onVerifyPhone: () => void;
+  /** Opens the login modal inline; dates and guests are kept. */
+  onLogIn: () => void;
+  /** Opens the contact form pre-filled with this listing and the dates (non-Georgian numbers, until international SMS). */
+  onContact: () => void;
+  /** Shown once, right after a successful verification from this page. */
+  phoneJustVerified?: boolean;
 }
 
 /** ₾ amounts: whole numbers stay whole, fractional show 2 decimals. */
@@ -96,7 +111,7 @@ interface BookingFormProps {
   isSubmitting: boolean;
   submitStatus: BookingWidgetProps['submitStatus'];
   bookingError: string;
-  bookingErrorCode?: 'phone_required' | null;
+  bookingErrorCode?: 'phone_unverified' | null;
   paymentMethod: BookingWidgetProps['paymentMethod'];
   onPaymentMethodChange: (v: 'pay_now' | 'pay_at_property') => void;
   onBook: () => void;
@@ -119,6 +134,106 @@ interface BookingFormProps {
   corporateMode?: boolean;
   corporateClientName?: string;
   onCorporateClientNameChange?: (v: string) => void;
+  eligibility: BookingEligibility;
+  onVerifyPhone: () => void;
+  onLogIn: () => void;
+  onContact: () => void;
+  phoneJustVerified?: boolean;
+}
+
+/**
+ * What a visitor who cannot book yet is told, and the one action that fixes
+ * it. Shown above the dates, before any captcha.
+ */
+function EligibilityNotice({
+  eligibility,
+  onVerifyPhone,
+  onLogIn,
+  onContact,
+  t,
+}: {
+  eligibility: Exclude<BookingEligibility, { status: 'checking' } | { status: 'eligible' }>;
+  onVerifyPhone: () => void;
+  onLogIn: () => void;
+  onContact: () => void;
+  t: BookingFormProps['t'];
+}) {
+  // A saved number the SMS gateway cannot reach (only +995 today): an honest
+  // message and a way to reach us, instead of a code that will never arrive.
+  // Replaced by the international-number path (phase 3).
+  if (eligibility.status === 'phone_unverified' && !eligibility.georgian) {
+    return (
+      <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-5" role="status">
+        <div className="flex items-start gap-2.5">
+          <div className="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0">
+            <i className="ri-global-line text-amber-600"></i>
+          </div>
+          <div className="min-w-0">
+            <p className="text-amber-900 font-semibold text-sm">{t('property.booking.foreignPhoneTitle')}</p>
+            <p className="text-amber-800 text-xs mt-1 leading-relaxed">{t('property.booking.foreignPhoneBody')}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+              <button
+                type="button"
+                onClick={onContact}
+                className="inline-flex items-center gap-1.5 bg-red-500 hover:bg-red-600 text-white text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                {t('property.booking.contactUsBtn')}
+              </button>
+              <button
+                type="button"
+                onClick={onVerifyPhone}
+                className="text-xs font-semibold text-amber-900 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+              >
+                {t('property.booking.useGeorgianNumberBtn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  let icon = 'ri-smartphone-line';
+  let title: string;
+  let body: string;
+  let action: string;
+  let onAction = onVerifyPhone;
+  if (eligibility.status === 'signed_out') {
+    icon = 'ri-lock-line';
+    title = t('property.booking.eligibilitySignedOutTitle');
+    body = t('property.booking.eligibilitySignedOutBody');
+    action = t('property.booking.eligibilityLogInBtn');
+    onAction = onLogIn;
+  } else if (eligibility.status === 'phone_missing') {
+    title = t('property.booking.eligibilityPhoneMissingTitle');
+    body = t('property.booking.eligibilityPhoneMissingBody');
+    action = t('property.booking.eligibilityAddPhoneBtn');
+  } else {
+    const normalized = normalizeGeoPhone(eligibility.phone);
+    title = t('property.booking.eligibilityPhoneUnverifiedTitle');
+    body = t('property.booking.eligibilityPhoneUnverifiedBody', { phone: normalized ? formatGeoPhone(normalized) : eligibility.phone });
+    action = t('property.booking.eligibilityVerifyPhoneBtn');
+  }
+  return (
+    <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-5" role="status">
+      <div className="flex items-start gap-2.5">
+        <div className="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0">
+          <i className={`${icon} text-amber-600`}></i>
+        </div>
+        <div className="min-w-0">
+          <p className="text-amber-900 font-semibold text-sm">{title}</p>
+          <p className="text-amber-800 text-xs mt-1 leading-relaxed">{body}</p>
+          <button
+            type="button"
+            onClick={onAction}
+            className="mt-3 inline-flex items-center gap-1.5 bg-red-500 hover:bg-red-600 text-white text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer whitespace-nowrap"
+          >
+            {action}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function BookingForm({
@@ -156,7 +271,14 @@ function BookingForm({
   corporateMode,
   corporateClientName,
   onCorporateClientNameChange,
+  eligibility,
+  onVerifyPhone,
+  onLogIn,
+  onContact,
+  phoneJustVerified,
 }: BookingFormProps) {
+  const blockedFromBooking = needsAction(eligibility) ? eligibility : null;
+  const canBook = eligibility.status === 'eligible';
   const nights = calculateNights();
   const isBlocked = checkIn && checkOut ? isDateRangeBlocked(checkIn, checkOut) : false;
   const conflictPlatforms = checkIn && checkOut ? getICalConflictPlatforms(checkIn, checkOut) : [];
@@ -203,6 +325,18 @@ function BookingForm({
         </div>
       )}
 
+      {/* Can't book yet → say so now, with the fix, before dates and captcha. */}
+      {blockedFromBooking && (
+        <EligibilityNotice eligibility={blockedFromBooking} onVerifyPhone={onVerifyPhone} onLogIn={onLogIn} onContact={onContact} t={t} />
+      )}
+
+      {phoneJustVerified && canBook && submitStatus !== 'success' && (
+        <div className="bg-green-50 border border-green-200 rounded-lg p-3 mb-5 flex items-center gap-2">
+          <i className="ri-checkbox-circle-line text-green-500"></i>
+          <p className="text-green-800 text-sm font-medium">{t('property.booking.phoneVerifiedNotice')}</p>
+        </div>
+      )}
+
       {/* Status messages */}
       {submitStatus === 'success' && (
         <div className="bg-green-50 border border-green-200 rounded-lg p-4 mb-5">
@@ -241,19 +375,20 @@ function BookingForm({
             </div>
             <div>
               <p className="text-red-800 font-medium text-sm">
-                {bookingErrorCode === 'phone_required' ? t('property.booking.phoneNumberRequiredTitle') : t('property.booking.bookingFailedTitle')}
+                {bookingErrorCode === 'phone_unverified' ? t('property.booking.phoneNotVerifiedTitle') : t('property.booking.bookingFailedTitle')}
               </p>
               <p className="text-red-700 text-xs mt-0.5 leading-relaxed">
                 {bookingError || t('property.booking.unexpectedError')}
               </p>
-              {bookingErrorCode === 'phone_required' && (
-                <a
-                  href="/profile"
-                  className="inline-flex items-center gap-1 mt-2 text-xs font-semibold text-red-600 hover:text-red-700 underline underline-offset-2"
+              {bookingErrorCode === 'phone_unverified' && !blockedFromBooking && (
+                <button
+                  type="button"
+                  onClick={onVerifyPhone}
+                  className="inline-flex items-center gap-1 mt-2 text-xs font-semibold text-red-600 hover:text-red-700 underline underline-offset-2 cursor-pointer"
                 >
-                  <i className="ri-user-line text-xs"></i>
-                  {t('property.booking.goToProfile')}
-                </a>
+                  <i className="ri-smartphone-line text-xs"></i>
+                  {t('property.booking.eligibilityVerifyPhoneBtn')}
+                </button>
               )}
             </div>
           </div>
@@ -529,32 +664,58 @@ function BookingForm({
         </div>
       )}
 
-      {/* CAPTCHA */}
-      <div className="flex justify-center mb-4">
-        <HCaptchaLib
-          ref={captchaRef}
-          sitekey={HCAPTCHA_SITE_KEY}
-          onVerify={onCaptchaVerify}
-          onExpire={onCaptchaExpire}
-          onError={onCaptchaExpire}
-          theme="light"
-        />
-      </div>
+      {/* CAPTCHA — only once the visitor can actually book, so nobody solves
+          it and is then told they can't. */}
+      {canBook && (
+        <div className="flex justify-center mb-4">
+          <HCaptchaLib
+            ref={captchaRef}
+            sitekey={HCAPTCHA_SITE_KEY}
+            onVerify={onCaptchaVerify}
+            onExpire={onCaptchaExpire}
+            onError={onCaptchaExpire}
+            theme="light"
+          />
+        </div>
+      )}
 
-      {/* Submit */}
-      <button
-        type="button"
-        onClick={onBook}
-        disabled={isSubmitting || !captchaToken}
-        className={`notranslate w-full py-3.5 rounded-xl font-bold text-base cursor-pointer whitespace-nowrap transition-colors ${
-          isSubmitting || !captchaToken
-            ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
-            : 'bg-red-500 hover:bg-red-600 text-white'
-        }`}
-        translate="no"
-      >
-        {isSubmitting ? submittingLabel : bookBtnLabel}
-      </button>
+      {/* Submit — or, while they can't book yet, the action that fixes it. */}
+      {blockedFromBooking ? (
+        <button
+          type="button"
+          onClick={
+            blockedFromBooking.status === 'signed_out'
+              ? onLogIn
+              : blockedFromBooking.status === 'phone_unverified' && !blockedFromBooking.georgian
+              ? onContact
+              : onVerifyPhone
+          }
+          className="notranslate w-full py-3.5 rounded-xl font-bold text-base cursor-pointer whitespace-nowrap transition-colors bg-red-500 hover:bg-red-600 text-white"
+          translate="no"
+        >
+          {blockedFromBooking.status === 'signed_out'
+            ? t('property.booking.eligibilityLogInBtn')
+            : blockedFromBooking.status === 'phone_unverified' && !blockedFromBooking.georgian
+            ? t('property.booking.contactUsBtn')
+            : blockedFromBooking.status === 'phone_missing'
+            ? t('property.booking.eligibilityAddPhoneBtn')
+            : t('property.booking.eligibilityVerifyPhoneBtn')}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={onBook}
+          disabled={!canBook || isSubmitting || !captchaToken}
+          className={`notranslate w-full py-3.5 rounded-xl font-bold text-base cursor-pointer whitespace-nowrap transition-colors ${
+            !canBook || isSubmitting || !captchaToken
+              ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+              : 'bg-red-500 hover:bg-red-600 text-white'
+          }`}
+          translate="no"
+        >
+          {isSubmitting ? submittingLabel : eligibility.status === 'checking' ? t('property.booking.eligibilityChecking') : bookBtnLabel}
+        </button>
+      )}
 
       {/* Reassurance note (from the reference). Only for pay-at-property — a
           pay-now booking redirects to the bank and charges immediately, so
@@ -618,6 +779,11 @@ export default function BookingWidget({
   corporateMode,
   corporateClientName,
   onCorporateClientNameChange,
+  eligibility,
+  onVerifyPhone,
+  onLogIn,
+  onContact,
+  phoneJustVerified,
 }: BookingWidgetProps) {
   const captchaRef = useRef<HCaptchaLib>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -675,6 +841,11 @@ export default function BookingWidget({
     corporateMode,
     corporateClientName,
     onCorporateClientNameChange,
+    eligibility,
+    onVerifyPhone,
+    onLogIn,
+    onContact,
+    phoneJustVerified,
   };
 
   // "Reserve" sticky bar label

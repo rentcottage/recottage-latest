@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { supabase } from '../../lib/supabase';
 import { upsertProfile, checkEmailBlocked, ensurePhoneVerification } from '../../hooks/useAuth';
 import { useT } from '../../i18n';
+import { takeAuthReturn } from '../../lib/authReturn';
 
 /**
  * If the user entered a phone number during email sign-up (before confirmation),
@@ -100,8 +101,12 @@ export default function AuthCallback() {
           if (!cancelled) {
             const provider = session.user.app_metadata?.provider ?? '';
             const needsPhone = await needsPhoneCompletion(session.user.id, provider);
-            // Redirect to /profile — ProfileCompletionGate will show the modal if phone is missing
-            navigate(needsPhone ? '/profile?complete=phone' : '/profile');
+            // Back to the listing (with dates and guests) when sign-in started
+            // from its booking widget; ProfileCompletionGate runs on every page,
+            // so a missing name or phone is still asked for there. Otherwise
+            // /profile, where the gate shows the modal if phone is missing.
+            const back = takeAuthReturn();
+            navigate(back ?? (needsPhone ? '/profile?complete=phone' : '/profile'));
           }
           return;
         }
@@ -134,7 +139,8 @@ export default function AuthCallback() {
 
             const provider = s.user.app_metadata?.provider ?? '';
             const needsPhone = await needsPhoneCompletion(s.user.id, provider);
-            navigate(needsPhone ? '/profile?complete=phone' : '/profile');
+            const back = takeAuthReturn();
+            navigate(back ?? (needsPhone ? '/profile?complete=phone' : '/profile'));
           }
         });
 
