@@ -634,6 +634,29 @@ skipped on that rule (measured 2026-11-30). Most of them were small at upload
   and the rejected "Seaside cottage კოტეჯი სისაიდი" (all 10 — it now has no
   photos). The other 10 were referenced nowhere. None was in the backup.
 
+### Reels black in Instagram Stories for some viewers — investigated 2026-12-03
+
+**The audio theory was wrong; don't re-investigate it.** The suspicion was
+that reels had no audio stream (music "dropped in September"). ffprobe of the
+live reel `social-videos/reels/2026-12-02-add809495f59d80b.mp4` showed an
+AAC-LC stereo 44.1 kHz track — the music was never dropped (render.py picks a
+track from `music/` every run; the render log names it).
+
+**The real finding was the colour range.** Every colour tag was `unknown`
+(range, matrix, primaries, transfer) while the pixels were full range (luma
+2–253, 15 of 16 sampled frames above 235). Untagged, each player guesses the
+range; a wrong guess shows the video dark or black — consistent with "black
+for some viewers, fine for me". Everything else was already right: H.264
+High 4.0, yuv420p, 30 fps, moov at the start (+faststart).
+
+**Fix:** rentcottage-reels `e3c420f` — the graph converts to BT.709 limited
+range and tags all four (`setparams`; the `-color_*` output flags alone left
+primaries/transfer `unknown`), audio AAC-LC 48 kHz, a silent AAC track if
+`music/` is ever empty, and `render_test.py` asserts the encode settings. A
+sample render probed `tv`/bt709 ×3, luma 8–239. **Proof pending:** the first
+live reel after the fix (Fri 2026-12-04, 18:10 Tbilisi) — check that Stories
+play for everyone.
+
 ## 2. Open follow-ups
 
 1. **Cancelled pay-now test** — the cancelled pay-now booking attempt was never
