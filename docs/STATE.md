@@ -1,7 +1,7 @@
 # RentCottage — deployed state
 
 Snapshot taken 2026-09-21 (end of day). `main` = `origin/main` = **3c71203**.
-Updated 2026-09-26: §2 item 17 (the nightly rebuild is live), the §1a reels
+Updated 2026-12-03: §1g (phone verification). Updated 2026-09-26: §2 item 17 (the nightly rebuild is live), the §1a reels
 render fix, and new open items 20–21.
 
 > **Current state, verified 2026-09-26.** **105 approved listings**
@@ -79,7 +79,7 @@ comparing hashes, never by the counter.**
 
 ### Migrations applied to production
 
-All thirteen, in order:
+All sixteen, in order:
 
 ```
 20260917130000_ical_export_tokens.sql
@@ -95,6 +95,9 @@ All thirteen, in order:
 20260918130200_admin_auth_failures.sql
 20260918140000_marketing_weekly_stats.sql      ← view, verified present
 20260920120000_storage_social_videos.sql       ← NEW 2026-09-20
+20261203120000_social_dispatch_cron.sql        ← 2026-12-03, pg_cron dispatch of social.yml
+20261203140000_social_videos_allow_jpeg.sql    ← 2026-12-03, Instagram crops
+20261203160000_profiles_phone_verified_server_only.sql ← 2026-12-03, §1g
 ```
 
 Verified live on 2026-09-21: view `marketing_weekly_stats` present, view
@@ -658,6 +661,84 @@ sample render probed `tv`/bt709 ×3, luma 8–239. **Proof pending:** the first
 live reel after the fix (Fri 2026-12-04, 18:10 Tbilisi) — check that Stories
 play for everyone.
 
+## 1g. Phone verification — users could verify themselves (fixed 2026-12-03)
+
+### The hole
+Any signed-in user could set `profiles.phone_verified = true` on their own row
+with one PATCH to `/rest/v1/profiles`: `anon` and `authenticated` held the
+table-wide INSERT/UPDATE grants (Supabase's default in `public`), and the only
+update policy, "Users can update own profile", limits rows, not columns. No
+trigger guarded the column. `bog-payment` trusts the flag to allow a booking,
+so the SMS check could be skipped entirely. The grant existed because the
+site's own code wrote the flag from the browser (the signup upsert in
+`useAuth.ts`, profile setup from a localStorage stash, `auth-callback`).
+
+No sign it was used: on 2026-12-03 all 43 verified profiles had a used SMS
+code (`phone_otps.consumed`) for their own number.
+
+### The fix — `30b1e44`, deployed 2026-12-03 in this order
+1. Frontend pushed first and confirmed live (Vercel production deploy of
+   `30b1e44` reported success; the live bundle no longer writes the flag).
+   The other order would have broken signups: Postgres refuses the whole
+   statement, so the number saved with the flag would have been lost too.
+2. Migration `20261203160000` applied with `supabase db query --linked -f`:
+   - `anon` loses INSERT/UPDATE on `profiles` entirely (RLS never let it write
+     a row anyway); `authenticated` gets them back column by column, **every
+     column except `phone_verified`**. A column added to `profiles` later is
+     not writable by users until it is granted explicitly.
+   - Trigger `profiles_protect_phone_verification`: a statement run as
+     `anon`/`authenticated` cannot set the flag even if the grant comes back,
+     and a user changing to a *different* number (by `phone_key`) loses the
+     verified status. `service_role` (phone-otp) and `postgres` unaffected.
+3. `python3 supabase/tests/db/phone_verified_test.py --linked` → all five
+   checks false (anon/authenticated × INSERT/UPDATE, trigger present). Run it
+   again after **any** change to `profiles` grants — nothing runs it
+   automatically. A rolled-back write as a real user confirmed names and
+   numbers still save and the flag is refused (`42501`).
+
+The only writer of the flag is now `phone-otp` (service role): the profile
+editor / Google completion pop-up (`stampProfilePhone`), and the `claim`
+action that redeems a signup verification once the account has a session.
+`tests/frontend/phoneVerifiedWrites.test.ts` fails if browser code puts the
+flag into a write again.
+
+### The server-side signup link never worked (0 of 18)
+`attach` (bind the SMS check to the new account, `c141dc2`, 2026-08-26) never
+recorded a binding in production: 18 verified `phone_otps` rows, `claimed_by`
+null on all 18. Cause — React stale state: the register page and the signup
+modal called `setOtpClaimToken(v.claimToken)` and then passed `otpClaimToken`
+to `signUpWithEmail` in the same click; state is not updated until the next
+render, so `''` was sent and `attach` was skipped. Fixed in `30b1e44` (a local
+variable).
+
+How the 43 verified profiles got their flag (read 2026-12-03): the **27 Google
+accounts** were stamped by `phone-otp` itself (server write, through the
+completion pop-up). Of the **16 email-signup accounts**, 11 used their code
+at signup, which reached the profile only through the browser write (the
+localStorage stash); the other 5 used it later, most likely in the profile
+editor, which the server stamps. So the browser write removed here was how
+signup verifications landed — not how every verified account got its flag. Since the stash only
+worked when the confirmation link was opened in the same browser, signups
+confirmed elsewhere lost verification.
+
+### Manual correction — 2026-12-03
+Profile `344e14ec-556d-43e1-aa8e-d185aa3bf24a` (email signup, 2026-12-01)
+passed SMS (`phone_otps` `4dd32588-…`, verified 16:30 UTC) but the profile was
+left unverified by the stale-state bug above. Set server-side with the admin
+role: `phone_verified = true`, and the OTP row marked `claimed_by` = that
+profile, `applied_at` = now, so it cannot be claimed again. Guarded on the
+number matching (`phone_key`). Reason: our bug lost a verification the user
+had really completed.
+
+### Still user-writable on `profiles`
+`role` and `email` are still writable by the user on their own row.
+**Nothing currently trusts `role`**: no RLS policy, SQL function or Edge
+Function reads it for authorisation (checked 2026-12-03; admin access is the
+`ADMIN_PANEL_PASSWORD` check in `_shared/adminAuth.ts`); it is only displayed
+in the admin user list. `email` mirrors `auth.users.email`; the profile page
+deliberately no longer writes it. Lock either down the same way before
+anything starts trusting it — §2 item 22.
+
 ## 2. Open follow-ups
 
 1. **Cancelled pay-now test** — the cancelled pay-now booking attempt was never
@@ -784,6 +865,10 @@ play for everyone.
     renderer already fails loudly and opens an issue (§1a); this closes the
     loop on the n8n side. The stray trailing `"` in the Meta URL is also
     introduced inside n8n (§1a).
+22. **`profiles.role` and `profiles.email` are still user-writable** (§1g).
+    Harmless today because nothing trusts them; revoke them like
+    `phone_verified` before anything does — e.g. an RLS policy or function
+    checking `role = 'admin'` would be self-grantable.
 
 ---
 
