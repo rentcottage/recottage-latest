@@ -756,7 +756,8 @@ The unverified-phone path was tested on the owner's spare Google account
   refused by `enforce_unique_contact`, because that number is on two other
   accounts; the owner chose to leave it empty. `…128` free again.
 - Reused 2026-12-04 to check the `/profile` display fix: `…128` set
-  unverified again for the check, then cleared again.
+  unverified again for the check (no SMS), then cleared again — `afc57f99`
+  ends with no number, unverified; `…128` on no account.
 
 ### Finding: one number on several accounts
 The owner's number (ending 89) was on **3** profiles despite the uniqueness
@@ -765,11 +766,31 @@ main account (`043d2786…`, Google, verified, 22 bookings), the spare above,
 and `3e25d8a1-140f-4365-a808-8e6a936dbfe2` (`lek…`, Google, verified
 2026-06-04, 0 bookings). The duplicates predate the trigger or bypassed it.
 With another account on the number, `phone-otp` refuses to (re)verify it on
-any of them. Now 2 (the spare was cleared). `3e25d8a1` is untouched; whose
-it is is not established. Across all profiles (read 2026-12-04):
-**5 numbers are shared by 10 accounts** (`group by phone_key(phone) having
-count(*) > 1`). Not cleaned up; each needs a decision about which account
-keeps the number. §2 item 23.
+any of them.
+
+Resolved 2026-12-04, owner-confirmed: `3e25d8a1` is a friend of the owner
+who signed in on the June SMS test evening (2026-06-04, the first day any
+`phone_otps` row exists; signed in once, zero activity since). Its verified
+flag was written by the browser, not by an SMS — no code was ever sent to
+that number before July. **Manual correction:** phone and `phone_verified`
+cleared on `3e25d8a1` (now no number, unverified); the account itself left
+alone. With the spare cleared too, the owner's number is on **exactly one
+account**, `043d2786` (verified).
+
+Across all profiles: 5 numbers on 10 accounts (2026-12-03) → **4 numbers on
+8 accounts** after this (2026-12-04; `group by phone_key(phone) having
+count(*) > 1`). The remaining four are not cleaned up; each needs a decision
+about which account keeps the number. §2 item 23.
+
+### `/profile` showed "—" for a saved but unverified number — fixed 2026-12-04
+The page awaited `ensurePhoneVerification()` (a phone-otp call for every
+unverified account) before showing the number, and reset it to `''` from a
+cached copy whenever the user object changed. It now shows the number from
+the database first (with "not verified" + "verify now"), redeems the signup
+binding afterwards (8 s cap), never blanks a loaded number, and shows "…"
+until the database answers. Root cause not reproduced (no signed-in session
+on this machine); owner checked the preview as `afc57f99` with `…128`
+unverified before it shipped.
 
 ### Still user-writable on `profiles`
 `role` and `email` are still writable by the user on their own row.
@@ -910,9 +931,10 @@ anything starts trusting it — §2 item 22.
     Harmless today because nothing trusts them; revoke them like
     `phone_verified` before anything does — e.g. an RLS policy or function
     checking `role = 'admin'` would be self-grantable.
-23. **5 phone numbers are on 10 accounts** (§1g). None of those accounts can
-    (re)verify the number while another holds it. Decide per number which
-    account keeps it; nothing was changed.
+23. **4 phone numbers are on 8 accounts** (§1g; was 5 on 10 — the owner's
+    number was resolved 2026-12-04). None of those accounts can (re)verify
+    the number while another holds it. Decide per number which account keeps
+    it; the remaining four are unchanged.
 
 ---
 
