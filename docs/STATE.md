@@ -987,6 +987,17 @@ index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
   → 403 `EMAIL_METHOD_CARD_ONLY`, before the property's own rule; TEST HATCH
   and agencies do not lift it; the trigger backstop maps to the same 403.
   Smoke test: create-order without a session → 401.
+- **booking-handler deployed 10:25:49 UTC** (`3cbe847`; handler.ts
+  `471decd0…`, templates.ts `f7b61d4f…`, index.ts, `_shared/telLink.ts` and
+  the 4 other `_shared` files match; `verify_jwt` false kept; previous build
+  = the commit before, backed up). `_shared/telLink.ts`: one `tel:` formatter
+  (same reading as `phone_key`; Georgian shapes → `+995…`, `+`/`00` kept, no
+  link when unreadable). Contact reveal finds the guest by `customer_id`
+  (email fallback only without one). Host reveal email: "სტუმრის
+  ვერიფიკაცია" line from `bookings.guest_verification_method` (none for
+  old bookings). Smoke test: cron action without the secret → 401.
+- **Next: frontend** (country picker, `set-international`, eligibility,
+  card-only messaging, host badge, `BookingCard` tel link) on a Vercel preview.
 
 ---
 
