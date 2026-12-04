@@ -16,8 +16,20 @@
 // This function is deployed with verify_jwt = false (see config.toml) so the
 // signup page can call it before the visitor has a session. It is therefore
 // public — abuse is bounded by per-phone and per-IP rate limits below.
+//
+// Actions: send / verify / attach / claim (SMS, Georgian numbers only) and
+// set-international (phase 3, the email path — no SMS: a signed-in account
+// with a confirmed email saves a full non-Georgian number, stored unverified
+// with verification_method = 'email'; see international.ts).
 // ─────────────────────────────────────────────────────────────────────────────
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { parsePhoneNumberFromString } from 'npm:libphonenumber-js@1.13.18/max';
+import {
+  classifyInternational,
+  emailPathRefusal,
+  EMAIL_PATH_REFUSALS,
+  type ParsePhone,
+} from './international.ts';
 
 const SMS_ENDPOINT = 'http://212.72.155.180:2375/api/sendmsg.php';
 
@@ -80,10 +92,10 @@ function makeClaimToken(): string {
  * page can reach it without a session, which means anything the body claims
  * about identity is attacker-controlled.
  */
-async function callerUserId(
+async function callerUser(
   req: Request,
   supabase: ReturnType<typeof createClient>,
-): Promise<string | null> {
+): Promise<{ id: string; email: string | null; email_confirmed_at: string | null } | null> {
   const header = req.headers.get('Authorization') ?? '';
   if (!/^bearer /i.test(header)) return null;
   const token = header.slice(7).trim();
@@ -92,7 +104,18 @@ async function callerUserId(
   if (!token) return null;
   const { data, error } = await supabase.auth.getUser(token);
   if (error || !data.user) return null;
-  return data.user.id;
+  return {
+    id: data.user.id,
+    email: data.user.email ?? null,
+    email_confirmed_at: data.user.email_confirmed_at ?? null,
+  };
+}
+
+async function callerUserId(
+  req: Request,
+  supabase: ReturnType<typeof createClient>,
+): Promise<string | null> {
+  return (await callerUser(req, supabase))?.id ?? null;
 }
 
 /**
@@ -233,6 +256,64 @@ Deno.serve(async (req: Request) => {
     // One-shot: the binding is spent whether or not the user later edits the number.
     await supabase.from('phone_otps').update({ applied_at: new Date().toISOString() }).eq('id', row.id);
     return json({ ok: true, verified: true, phone: row.phone });
+  }
+
+  // ── SET-INTERNATIONAL (the email path, phase 3) ────────────────────────────
+  // No SMS: the proof is the account's confirmed email. The number is checked
+  // for form only (libphonenumber), never Georgian, stored as E.164, and the
+  // profile gets verification_method = 'email' (phone_verified stays false).
+  // The database enforces the same: profiles_email_method_not_georgian.
+  if (body.action === 'set-international') {
+    const user = await callerUser(req, supabase);
+    let profile: { phone_verified: boolean | null } | null = null;
+    if (user) {
+      const { data, error: profErr } = await supabase
+        .from('profiles').select('phone_verified').eq('id', user.id).maybeSingle();
+      if (profErr) {
+        console.error('[phone-otp] set-international profile read error:', profErr);
+        return json({ ok: false, error: 'Could not save the phone number. Please try again.' }, 500);
+      }
+      profile = data;
+    }
+    const refusal = emailPathRefusal(user, profile);
+    if (refusal) {
+      const r = EMAIL_PATH_REFUSALS[refusal];
+      return json({ ok: false, code: refusal, error: r.error }, r.status);
+    }
+
+    const parsed = classifyInternational(body.phone, parsePhoneNumberFromString as unknown as ParsePhone);
+    if (!parsed.ok) return json({ ok: false, code: parsed.code, error: parsed.error }, 400);
+
+    const { data: taken, error: takenErr } = await supabase.rpc('phone_in_use', {
+      p: parsed.e164,
+      exclude_user: user!.id,
+    });
+    if (takenErr) {
+      console.error('[phone-otp] phone_in_use error:', takenErr);
+      return json({ ok: false, error: 'Could not check the phone number. Please try again.' }, 500);
+    }
+    if (taken) {
+      return json({ ok: false, code: 'PHONE_IN_USE', error: 'This phone number is already registered to another account.' }, 409);
+    }
+
+    const { data: updated, error: updErr } = await supabase
+      .from('profiles')
+      .update({ phone: parsed.e164, verification_method: 'email' })
+      .eq('id', user!.id)
+      .eq('phone_verified', false)   // never touches an SMS-verified account, even if it changed since the read
+      .select('id');
+    if (updErr) {
+      if (updErr.code === '23505') {
+        return json({ ok: false, code: 'PHONE_IN_USE', error: 'This phone number is already registered to another account.' }, 409);
+      }
+      console.error('[phone-otp] set-international update error:', updErr);
+      return json({ ok: false, error: 'Could not save the phone number. Please try again.' }, 500);
+    }
+    if (!updated || updated.length === 0) {
+      const r = EMAIL_PATH_REFUSALS.SMS_VERIFIED_ACCOUNT;
+      return json({ ok: false, code: 'SMS_VERIFIED_ACCOUNT', error: r.error }, r.status);
+    }
+    return json({ ok: true, method: 'email', phone: parsed.e164, country: parsed.country });
   }
 
   const phone = normalizePhone(body.phone ?? '');
