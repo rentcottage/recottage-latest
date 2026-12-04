@@ -179,8 +179,8 @@ def linked():
         return 1
     data = json.loads(p.stdout)
     rows = {r['what']: r['allowed'] for r in data['rows']}
-    base = {w: a for w, a in rows.items() if w.startswith(('anon:', 'authenticated:', 'trigger profiles_')) and ' ' not in w.split(':', 1)[1]}
-    base.update({w: a for w, a in rows.items() if w.startswith('trigger profiles_')})
+    original = {f'{r}:{p}' for r in ('anon', 'authenticated') for p in ('INSERT', 'UPDATE')}
+    base = {w: a for w, a in rows.items() if w in original or w.startswith('trigger profiles_')}
     try:
         assert_locked(base)
         leaks = [w for w, a in rows.items() if a]

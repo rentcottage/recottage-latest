@@ -5,7 +5,8 @@ fix, items 20–21), 2026-12-04 (§1g phone verification), and **2026-12-04
 morning**: the header, the §1a bucket types, §1b (social posting now runs on
 GitHub Actions dispatched by pg_cron, not n8n) and §2a; 2026-12-04 ~08:45 UTC:
 **§1h booking abuse limits live**, §2 items 25–27; ~09:56 UTC: §1h
-ban/cleanup deletions and §1i `phone_key` Migration A, item 27 resolved.
+ban/cleanup deletions and §1i `phone_key` Migration A, item 27 resolved;
+~10:16 UTC: §1j Migration B (`verification_method`).
 
 > **Current state, verified 2026-12-04 ~07:40 UTC.** **108 approved
 > listings** (`public_properties`). The live sitemap has **145 URLs**, 108 of
@@ -932,6 +933,40 @@ index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
 - A Georgian number typed `+5…` (no 995) is now a different key from `5…`;
   none stored. New-input validation belongs in phase 3's phone-otp.
 - Tests: `supabase/tests/db/phone_key_test.py` (local PG17).
+
+---
+
+## 1j. `verification_method` — Migration B, applied 2026-12-04 10:15:28 UTC
+
+`20261204150000_verification_method.sql`. How an account proved itself:
+
+| `profiles.verification_method` | Meaning | Set by |
+|---|---|---|
+| `sms` | passed SMS on a +995 number — **exactly when `phone_verified`** | derived by trigger from the flag (any role); phone-otp unchanged |
+| `email` | confirmed account email + full `+` non-Georgian number | server only (phone-otp, phase 3) |
+| null | neither — cannot book | |
+
+- Not user-writable: no column grant (anon/authenticated), and trigger
+  `profiles_protect_phone_verification` refuses a user statement touching
+  either column; a user changing to a different number (by `phone_key`)
+  loses **both** flag and method; re-spelling keeps them.
+- CHECK constraints (every role, postgres too): `profiles_verification_method_values`,
+  `profiles_sms_method_is_the_flag`, `profiles_sms_only_georgian` (flag ⇒ +995),
+  `profiles_email_method_not_georgian` (email ⇒ `+` number, not +995). So a
+  +995 number can never be on the email path, and an account holding an
+  SMS-verified Georgian number holds `sms`, never `email`.
+- `bookings.guest_verification_method`: copied from the guest's profile by
+  trigger `bookings_guest_verification_method` at insert (whatever the writer
+  sends), never changed after; null for the 67 older bookings. Inserting a
+  `pay_at_property` booking for an `email` guest raises
+  `EMAIL_METHOD_CARD_ONLY` (control 1 backstop; bog-payment refuses first).
+- Backfill: 43 `sms` = 43 verified, 0 mismatches. `phone_verified_test.py
+  --linked` now 18 checks (both columns' grants, 4 constraints, both
+  triggers), all pass. Rolled-back check on production: server setting
+  `email` on the owner's verified account → stays `sms`; dropping the flag to
+  force it → `profiles_email_method_not_georgian`; as the user → 42501.
+- Tests: `supabase/tests/db/verification_method_test.py` (local PG17; 9
+  mutants, all caught).
 
 ---
 
