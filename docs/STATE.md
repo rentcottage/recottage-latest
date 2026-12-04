@@ -1065,6 +1065,16 @@ Unverified and email-method numbers reserve nothing." Migration
   caught). Live post-check: trigger def as above, `phone_in_use` verified-only,
   43 verified profiles unchanged, anon has no execute.
 
+### Manual correction 2026-12-04 18:58 UTC (owner-decided)
+Cleared phone, `phone_verified` and `verification_method` on the second account of each shared verified number; accounts and bookings untouched. Reason: one SMS-verified number must belong to one account (§1k); the owner chose the keeper.
+- `…529`: kept fcc83551, cleared aeb8e545 (same-day duplicate, 0 bookings).
+- `…395`: kept b3f6fba1 (10 bookings), cleared dbbdd34a (1 booking).
+- `…192`: kept 734fdad5 (host with a listing), cleared f3d986af (0 bookings).
+Guarded SQL (aborts unless still verified on the keeper's number). After: 0 shared verified numbers, 40 verified profiles.
+
+### Contact phones on become-host / corporate validated at the source — deployed 2026-12-04 19:00 UTC
+`_shared/contactPhone.ts`: Georgian shapes → `+995`+9 digits; other countries via phone-otp's `classifyInternational` (foreign hosts welcome); anything else 400 `INVALID_PHONE` / `MISSING_PHONE`. Stored as E.164 (host_phone used to be stored as typed, 7 formats; it also went unescaped into the admin email). property-application-handler `6e9b7ba9…`, corporate-application-handler `ac533a3c…`, contactPhone.ts `823d050e…` verified by hash; previous builds = repo HEAD before (`bb9f9fa9…`, `68c727db…`). Smoke: bad number → 400 INVALID_PHONE. Existing host_phone rows not backfilled.
+
 ## 1l. Phase 3 frontend — on preview branch `phase3-intl-phone` (not live)
 
 Country picker (`src/components/ui/PhoneInput.tsx`; Georgia first, 245

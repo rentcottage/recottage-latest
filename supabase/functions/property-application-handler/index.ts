@@ -1,4 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { parsePhoneNumberFromString } from 'npm:libphonenumber-js@1.13.18/max';
+import { contactPhone, CONTACT_PHONE_ERRORS } from '../_shared/contactPhone.ts';
 
 const RESEND_API_KEY = Deno.env.get('RESEND_API_KEY') ?? '';
 const COMPANY_EMAIL = 'info.rentcottage@gmail.com';
@@ -418,7 +420,7 @@ Deno.serve(async (req: Request) => {
     }
 
     const {
-      host_first_name, host_last_name, host_email, host_phone,
+      host_first_name, host_last_name, host_email,
       property_type, location, bedrooms, bathrooms, max_guests,
       amenities, categories, photo_urls, title, description, price_per_night,
       pricing_type, guest_pricing_tiers, accepted_payment_methods,
@@ -434,6 +436,15 @@ Deno.serve(async (req: Request) => {
         status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
+
+    // One stored shape (E.164), any country; never stored as typed.
+    const phoneCheck = contactPhone(body.host_phone, parsePhoneNumberFromString as never);
+    if (!phoneCheck.ok) {
+      return new Response(JSON.stringify({ error: CONTACT_PHONE_ERRORS[phoneCheck.code], code: phoneCheck.code }), {
+        status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    const host_phone = phoneCheck.e164;
 
     const { data: app, error: dbError } = await supabase
       .from('property_applications')

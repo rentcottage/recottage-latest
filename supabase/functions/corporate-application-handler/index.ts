@@ -5,6 +5,8 @@
 // POST action=admin-commissions → agency-tagged bookings + rates (payout report)
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { parsePhoneNumberFromString } from 'npm:libphonenumber-js@1.13.18/max';
+import { contactPhone, CONTACT_PHONE_ERRORS } from '../_shared/contactPhone.ts';
 
 const RESEND_API_KEY = Deno.env.get('RESEND_API_KEY') ?? '';
 const COMPANY_EMAIL = 'info.rentcottage@gmail.com';
@@ -338,12 +340,17 @@ Deno.serve(async (req: Request) => {
   const rep_first_name = String(body.rep_first_name ?? '').trim();
   const rep_last_name = String(body.rep_last_name ?? '').trim();
   const email = String(body.email ?? '').trim().toLowerCase();
-  const phone = String(body.phone ?? '').trim();
   const password = String(body.password ?? '');
 
-  if (!agency_name || !tax_id || !rep_first_name || !rep_last_name || !email || !phone || !password) {
+  if (!agency_name || !tax_id || !rep_first_name || !rep_last_name || !email || !password) {
     return jsonResponse({ error: 'Missing required fields' }, 400);
   }
+  // One stored shape (E.164), any country; never stored as typed.
+  const phoneCheck = contactPhone(body.phone, parsePhoneNumberFromString as never);
+  if (!phoneCheck.ok) {
+    return jsonResponse({ error: CONTACT_PHONE_ERRORS[phoneCheck.code], code: phoneCheck.code }, 400);
+  }
+  const phone = phoneCheck.e164;
   if (password.length < 8) {
     return jsonResponse({ error: 'Password must be at least 8 characters.' }, 400);
   }
