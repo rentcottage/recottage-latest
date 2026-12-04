@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useT } from '../../i18n';
-import { countryOptions, callingCodeOf, entryFromStored, flagOf, isKnownCountry, type PhoneEntry } from '../../lib/intlPhone';
+import { countryOptions, callingCodeOf, entryFromStored, flagOf, isKnownCountry, loadExampleNumber, type PhoneEntry } from '../../lib/intlPhone';
 
 interface Props {
   value: PhoneEntry;
@@ -12,6 +12,8 @@ interface Props {
   required?: boolean;
   disabled?: boolean;
   id?: string;
+  /** Spoken name of the number field (the visible label is not tied to it). Default: "Phone number". */
+  ariaLabel?: string;
 }
 
 /**
@@ -24,10 +26,19 @@ interface Props {
  * Typing a full '+44…' number works under any country: on blur it moves the
  * picker to that number's country. resolvePhone() decides what the entry is.
  */
-export default function PhoneInput({ value, onChange, fieldClassName, placeholder, autoFocus, required, disabled, id }: Props) {
+export default function PhoneInput({ value, onChange, fieldClassName, placeholder, autoFocus, required, disabled, id, ariaLabel }: Props) {
   const { t, lang } = useT();
   const options = useMemo(() => countryOptions(lang), [lang]);
   const country = isKnownCountry(value.country) ? value.country : 'GE';
+  // The placeholder follows the picked country: a sample number written the
+  // way that country writes it (loaded lazily; Georgia needs nothing).
+  const [example, setExample] = useState<{ iso: string; text: string }>({ iso: 'GE', text: '555 12 34 56' });
+  useEffect(() => {
+    if (country === 'GE') { setExample({ iso: 'GE', text: '555 12 34 56' }); return; }
+    let live = true;
+    loadExampleNumber().then((ex) => { if (live) setExample({ iso: country, text: ex(country) }); }).catch(() => {});
+    return () => { live = false; };
+  }, [country]);
 
   const onBlur = () => {
     const typed = value.national.trim();
@@ -61,7 +72,8 @@ export default function PhoneInput({ value, onChange, fieldClassName, placeholde
         value={value.national}
         onChange={(e) => onChange({ country, national: e.target.value })}
         onBlur={onBlur}
-        placeholder={placeholder ?? (country === 'GE' ? '555 12 34 56' : '')}
+        placeholder={placeholder ?? (example.iso === country ? example.text : '')}
+        aria-label={ariaLabel ?? t('account.phoneVerifyModal.phoneNumber')}
         autoFocus={autoFocus}
         required={required}
         disabled={disabled}

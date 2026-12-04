@@ -46,6 +46,7 @@ interface HostBooking {
   date_change_requested_at: string | null;
   approval_deadline?: string | null;
   rejection_note?: string | null;
+  guest_verification_method?: 'sms' | 'email' | null;
 }
 
 interface HostProperty {
@@ -116,7 +117,7 @@ function HostDashboardContent() {
       const propertyIds = hostProperties.map((p) => p.id);
       const { data: bookingData } = await supabase
         .from('bookings')
-        .select('id, user_name, user_email, property_id, property_title, property_location, check_in, check_out, guests, price_per_night, total_price, status, payment_status, payment_method, created_at, requested_check_in, requested_check_out, requested_total_price, date_change_status, date_change_requested_at, approval_deadline, rejection_note')
+        .select('id, user_name, user_email, property_id, property_title, property_location, check_in, check_out, guests, price_per_night, total_price, status, payment_status, payment_method, created_at, requested_check_in, requested_check_out, requested_total_price, date_change_status, date_change_requested_at, approval_deadline, rejection_note, guest_verification_method')
         .in('property_id', propertyIds)
         .order('created_at', { ascending: false });
       setBookings((bookingData ?? []) as HostBooking[]);

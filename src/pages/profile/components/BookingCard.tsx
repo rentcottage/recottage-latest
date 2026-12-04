@@ -6,6 +6,8 @@ import { useAuth } from '../../../hooks/useAuth';
 import ChangeDatesModal from './ChangeDatesModal';
 import WriteReviewModal from './WriteReviewModal';
 import { useT } from '../../../i18n';
+import { telHref } from '../../../../supabase/functions/_shared/telLink.ts';
+import { displayPhone } from '../../../lib/intlPhone';
 
 type TFunc = (key: string, vars?: Record<string, string | number>) => string;
 
@@ -261,9 +263,18 @@ export default function BookingCard({ booking, onRefresh }: BookingCardProps) {
                           <div className="w-3.5 h-3.5 flex items-center justify-center flex-shrink-0">
                             <i className="ri-phone-line text-green-600 text-xs"></i>
                           </div>
-                          <a href={`tel:${hostContact.phone}`} className="text-xs text-green-700 hover:underline">
-                            {hostContact.phone}
-                          </a>
+                          {(() => {
+                            // The shared formatter (same as the host emails): a full
+                            // international number, or no link at all if it can't be read.
+                            const href = telHref(hostContact.phone);
+                            return href ? (
+                              <a href={href} className="text-xs text-green-700 hover:underline">
+                                {displayPhone(href.slice(4))}
+                              </a>
+                            ) : (
+                              <span className="text-xs text-green-700">{hostContact.phone}</span>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

@@ -6,6 +6,9 @@ import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../hooks/useAuth';
 import { useT } from '../../i18n';
 import PasswordInput from '../../components/ui/PasswordInput';
+import PhoneInput from '../../components/ui/PhoneInput';
+import { DEFAULT_COUNTRY, resolvePhone, type PhoneEntry } from '../../lib/intlPhone';
+import { phoneErrorText } from '../../lib/phoneMessages';
 
 const CORPORATE_FN_URL = `${import.meta.env.VITE_PUBLIC_SUPABASE_URL}/functions/v1/corporate-application-handler`;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_PUBLIC_SUPABASE_ANON_KEY as string;
@@ -31,6 +34,7 @@ export default function CorporatePage() {
   const [existing, setExisting] = useState<CorporateApplication | null>(null);
 
   // Apply form
+  const [agencyPhone, setAgencyPhone] = useState<PhoneEntry>({ country: DEFAULT_COUNTRY, national: '' });
   const [form, setForm] = useState({
     agency_name: '',
     tax_id: '',
@@ -87,7 +91,7 @@ export default function CorporatePage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError('');
-    if (!form.agency_name || !form.tax_id || !form.rep_first_name || !form.rep_last_name || !form.email || !form.phone.trim() || !form.password) {
+    if (!form.agency_name || !form.tax_id || !form.rep_first_name || !form.rep_last_name || !form.email || !agencyPhone.national.trim() || !form.password) {
       setSubmitError(t('corporate.landing.errorFillRequired'));
       return;
     }
@@ -99,9 +103,17 @@ export default function CorporatePage() {
       setSubmitError(t('corporate.landing.errorPasswordMismatch'));
       return;
     }
+    // Any country, Georgia by default; sent (and stored) as E.164.
+    const resolvedPhone = await resolvePhone(agencyPhone);
+    if (!resolvedPhone.ok) {
+      setSubmitError(phoneErrorText(resolvedPhone.code === 'INVALID_GEORGIAN' ? 'INVALID_NUMBER' : resolvedPhone.code, t));
+      return;
+    }
+    const phoneE164 = resolvedPhone.kind === 'georgian' ? `+${resolvedPhone.value}` : resolvedPhone.value;
     setSubmitting(true);
     try {
-      const { confirm_password: _confirm, ...payload } = form;
+      const { confirm_password: _confirm, ...rest } = form;
+      const payload = { ...rest, phone: phoneE164 };
       void _confirm;
       const res = await fetch(CORPORATE_FN_URL, {
         method: 'POST',
@@ -114,7 +126,9 @@ export default function CorporatePage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setSubmitError((data.error as string) ?? `Request failed (${res.status})`);
+        setSubmitError(data.code === 'INVALID_PHONE' || data.code === 'MISSING_PHONE'
+          ? phoneErrorText('INVALID_NUMBER', t)
+          : (data.error as string) ?? `Request failed (${res.status})`);
       } else {
         setSubmitSuccess(true);
       }
@@ -268,7 +282,15 @@ export default function CorporatePage() {
                   <Field label={t('corporate.landing.fieldRepLastName')} value={form.rep_last_name} onChange={update('rep_last_name')} placeholder={t('corporate.landing.fieldLastNamePlaceholder')} />
                 </div>
                 <Field label={t('corporate.landing.fieldEmail')} type="email" value={form.email} onChange={update('email')} placeholder="agency@example.com" />
-                <Field label={t('corporate.landing.fieldPhone')} type="tel" value={form.phone} onChange={update('phone')} placeholder="+995 555 12 34 56" />
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1.5">{t('corporate.landing.fieldPhone')}</label>
+                  <PhoneInput
+                    value={agencyPhone}
+                    onChange={setAgencyPhone}
+                    ariaLabel={t('corporate.landing.fieldPhone')}
+                    fieldClassName="w-full px-3.5 py-2.5 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-transparent focus-within:ring-2 focus-within:ring-emerald-500 transition-shadow"
+                  />
+                </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <Field label={t('corporate.landing.fieldPassword')} type="password" value={form.password} onChange={update('password')} placeholder="••••••••" />
                   <Field label={t('corporate.landing.fieldConfirmPassword')} type="password" value={form.confirm_password} onChange={update('confirm_password')} placeholder="••••••••" />

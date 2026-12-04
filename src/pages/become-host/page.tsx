@@ -6,6 +6,9 @@ import LocationPicker from '../../components/feature/LocationPicker';
 import SEO from '../../components/feature/SEO';
 import { uploadPropertyPhoto } from '../../lib/photoUpload';
 import { useT } from '../../i18n';
+import PhoneInput from '../../components/ui/PhoneInput';
+import { DEFAULT_COUNTRY, resolvePhone, type PhoneEntry } from '../../lib/intlPhone';
+import { phoneErrorText } from '../../lib/phoneMessages';
 
 const PROPERTY_APP_FN_URL =
   'https://fkjkyzpunatzkovqxyzp.supabase.co/functions/v1/property-application-handler';
@@ -47,6 +50,9 @@ export default function BecomeHost() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [errorDetail, setErrorDetail] = useState<string>('');
+  // Any country (a foreign owner of a Georgian cottage is a welcome host);
+  // Georgia by default. Sent, and stored, as E.164.
+  const [hostPhone, setHostPhone] = useState<PhoneEntry>({ country: DEFAULT_COUNTRY, national: '' });
   const [pricingType, setPricingType] = useState<'fixed' | 'per_guest'>('fixed');
   const [guestTierPrices, setGuestTierPrices] = useState<Record<number, string>>({});
   const [hostCaptchaToken, setHostCaptchaToken] = useState('');
@@ -189,7 +195,7 @@ export default function BecomeHost() {
     if (!formData.firstName) missing.push(t('account.becomeHost.missingFirstName'));
     if (!formData.lastName) missing.push(t('account.becomeHost.missingLastName'));
     if (!formData.email) missing.push(t('account.becomeHost.missingEmail'));
-    if (!formData.phone) missing.push(t('account.becomeHost.missingPhone'));
+    if (!hostPhone.national.trim()) missing.push(t('account.becomeHost.missingPhone'));
     if (!formData.propertyType) missing.push(t('account.becomeHost.missingPropertyTypeStep1'));
     if (!formData.locationCity) missing.push(t('account.becomeHost.missingLocationStep1'));
     if (!formData.locationRegion) missing.push(t('account.becomeHost.missingRegion'));
@@ -211,6 +217,15 @@ export default function BecomeHost() {
       setSubmitStatus('error');
       return;
     }
+
+    // Checked before any photo is uploaded.
+    const resolvedPhone = await resolvePhone(hostPhone);
+    if (!resolvedPhone.ok) {
+      setErrorDetail(phoneErrorText(resolvedPhone.code === 'INVALID_GEORGIAN' ? 'INVALID_NUMBER' : resolvedPhone.code, t));
+      setSubmitStatus('error');
+      return;
+    }
+    const hostPhoneE164 = resolvedPhone.kind === 'georgian' ? `+${resolvedPhone.value}` : resolvedPhone.value;
 
     setIsSubmitting(true);
     setSubmitStatus('idle');
@@ -239,7 +254,7 @@ export default function BecomeHost() {
           host_first_name: formData.firstName,
           host_last_name: formData.lastName,
           host_email: formData.email,
-          host_phone: formData.phone,
+          host_phone: hostPhoneE164,
           property_type: formData.propertyType,
           location,
           bedrooms: parseInt(formData.bedrooms),
@@ -285,16 +300,20 @@ export default function BecomeHost() {
           phone: '',
           acceptedPaymentMethods: 'both',
         });
+        setHostPhone({ country: DEFAULT_COUNTRY, national: '' });
         setPricingType('fixed');
         setGuestTierPrices({});
         setCurrentStep(1);
       } else {
         let serverMsg = '';
+        let serverCode = '';
         try {
           const txt = await response.text();
-          try { serverMsg = (JSON.parse(txt).error as string) || txt; } catch { serverMsg = txt; }
+          try { const j = JSON.parse(txt); serverMsg = (j.error as string) || txt; serverCode = String(j.code ?? ''); } catch { serverMsg = txt; }
         } catch { /* ignore */ }
-        setErrorDetail(t('account.becomeHost.serverRejectedError', { status: response.status, detail: serverMsg ? ': ' + serverMsg : '' }));
+        setErrorDetail(serverCode === 'INVALID_PHONE' || serverCode === 'MISSING_PHONE'
+          ? phoneErrorText('INVALID_NUMBER', t)
+          : t('account.becomeHost.serverRejectedError', { status: response.status, detail: serverMsg ? ': ' + serverMsg : '' }));
         setSubmitStatus('error');
         hostCaptchaRef.current?.resetCaptcha();
         setHostCaptchaToken('');
@@ -906,12 +925,11 @@ export default function BecomeHost() {
 
                 <div>
                   <label className="block text-sm font-medium text-gray-707 mb-2">{t('account.becomeHost.phoneLabel')}</label>
-                  <input
-                    type="tel"
-                    placeholder={t('account.becomeHost.phonePlaceholder')}
-                    value={formData.phone}
-                    onChange={(e) => handleInputChange('phone', e.target.value)}
-                    className="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500 focus:border-transparent"
+                  <PhoneInput
+                    value={hostPhone}
+                    onChange={setHostPhone}
+                    ariaLabel={t('account.becomeHost.phoneLabel')}
+                    fieldClassName="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500 focus:border-transparent focus-within:ring-2 focus-within:ring-red-500"
                     required
                   />
                 </div>

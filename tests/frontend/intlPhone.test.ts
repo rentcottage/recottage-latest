@@ -111,3 +111,13 @@ test('display, flags, options', () => {
   const names = opts.slice(1).map((o) => o.label.replace(/^\S+ /, ''));
   assert.deepEqual(names, [...names].sort((a, b) => a.localeCompare(b, 'en')));
 });
+
+test('booking card: tel link from the shared formatter, readable text, no link when unreadable', async () => {
+  const { telHref } = await import('../../supabase/functions/_shared/telLink.ts');
+  const shown = (raw: string) => { const h = telHref(raw); return h ? [h, displayPhone(h.slice(4))] : [null, raw]; };
+  assert.deepEqual(shown('555 12 34 56'), ['tel:+995555123456', '+995 555 12 34 56']);
+  assert.deepEqual(shown('995555123456'), ['tel:+995555123456', '+995 555 12 34 56']);
+  assert.deepEqual(shown('+447911123456'), ['tel:+447911123456', '+44 7911123456']);
+  assert.deepEqual(shown('ask at reception'), [null, 'ask at reception']);
+  assert.deepEqual(shown('5551234'), [null, '5551234']);
+});

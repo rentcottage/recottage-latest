@@ -79,6 +79,24 @@ export function loadPhoneParser(): Promise<PhoneParse> {
   return parserPromise;
 }
 
+let examplesPromise: Promise<(iso: string) => string> | null = null;
+/**
+ * A sample mobile number of `iso`, written the way that country writes it
+ * nationally ('07400 123456' for GB) — the placeholder once a country is
+ * picked. Loaded with the parser, so only when a non-Georgian country is chosen.
+ */
+export function loadExampleNumber(): Promise<(iso: string) => string> {
+  examplesPromise ??= Promise.all([import('libphonenumber-js/max'), import('libphonenumber-js/mobile/examples')])
+    .then(([lib, ex]) => (iso: string) => {
+      try {
+        return lib.getExampleNumber(iso as never, ex.default)?.formatNational() ?? '';
+      } catch {
+        return '';
+      }
+    });
+  return examplesPromise;
+}
+
 /**
  * Check a phone entry. Georgian → SMS path (gateway format). Any other number
  * → the email path's rules, decided by the server's own classifyInternational().

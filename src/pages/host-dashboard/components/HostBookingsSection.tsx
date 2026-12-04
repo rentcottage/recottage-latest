@@ -25,6 +25,8 @@ interface Booking {
   date_change_requested_at: string | null;
   approval_deadline?: string | null;
   rejection_note?: string | null;
+  /** How the guest was verified when booking (copied at insert; null for older bookings). Badge only. */
+  guest_verification_method?: 'sms' | 'email' | null;
 }
 
 type FilterStatus = 'all' | 'pending_host_approval' | 'confirmed' | 'cancelled' | 'completed' | 'rejected';
@@ -116,6 +118,13 @@ function paymentBadge(s: string | null) {
   if (s === 'refunded' || s === 'refund_pending') return 'bg-amber-100 text-amber-700';
   if (s === 'cancelled') return 'bg-red-100 text-red-500';
   return 'bg-gray-100 text-gray-500';
+}
+
+// How the guest proved who they are — never their contact details (privacy rule above).
+function guestVerificationBadge(m: string | null | undefined, t: (key: string) => string) {
+  if (m === 'sms') return { cls: 'bg-green-50 text-green-700 border-green-200', label: t('host.bookings.verifiedSms'), title: t('host.bookings.verifiedSmsHint'), icon: 'ri-smartphone-line' };
+  if (m === 'email') return { cls: 'bg-blue-50 text-blue-700 border-blue-200', label: t('host.bookings.verifiedEmail'), title: t('host.bookings.verifiedEmailHint'), icon: 'ri-mail-check-line' };
+  return null;
 }
 
 function paymentMethodBadge(m: string | null, t: (key: string) => string) {
@@ -572,6 +581,15 @@ export default function HostBookingsSection({ bookings, loading, showCancelledOn
                               <i className="ri-lock-line text-[10px]"></i>
                               {t('host.bookings.private')}
                             </p>
+                            {(() => {
+                              const v = guestVerificationBadge(b.guest_verification_method, t);
+                              return v ? (
+                                <span title={v.title} className={`mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap ${v.cls}`}>
+                                  <i className={`${v.icon} text-[11px]`}></i>
+                                  {v.label}
+                                </span>
+                              ) : null;
+                            })()}
                           </div>
                         </div>
                       </td>
