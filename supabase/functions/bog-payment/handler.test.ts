@@ -38,10 +38,13 @@ class FakeDb {
   nowMs = NOW;
   rpcCalls: { name: string; args: Row }[] = [];
   rpcFail: (name: string) => boolean = () => false;
+  /** When set, create_booking_checked returns this error (the abuse limits). */
+  limitError: Row | null = null;
   rpc(name: string, args: Row) {
     this.rpcCalls.push({ name, args });
     const out = (() => {
       if (this.rpcFail(name)) return { data: null, error: { message: 'connection reset internal-detail', code: 'XX000' } };
+      if (name === 'create_booking_checked' && this.limitError) return { data: null, error: { ...this.limitError } };
       if (name === 'create_booking_checked') return this.createBookingChecked(args.p_booking);
       if (name === 'apply_paid_status') return this.applyPaidStatus(String(args.p_booking_id), args.p_updates);
       return { data: null, error: { message: `unknown rpc ${name}` } };
@@ -198,6 +201,7 @@ const ENV: Record<string, string> = {
   INTERNAL_API_KEY: INTERNAL_KEY,
   SUPABASE_URL: 'https://proj.supabase.test',
   SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret-value',
+  BOOKING_IP_PEPPER: 'booking-ip-pepper-secret-value',
 };
 
 const GUEST_EMAIL = 'guest.private@example.test';
@@ -1150,4 +1154,70 @@ test('PROPERTY_ID non-canonical or non-uuid ids → 400 Invalid property_id befo
     assert.equal(h.db.writes.length, 0);
     assert.equal(h.net.bogCalls().length, 0);
   }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ABUSE LIMITS (migration *_booking_abuse_limits.sql; enforced in SQL, tested
+// against Postgres in supabase/tests/db/booking_limits_test.py). Here: the IP
+// hash bog-payment sends, and how each refusal reaches the guest.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function hmacHex(key: string, msg: string): Promise<string> {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return [...new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+test('LIMITS create-order sends an HMAC of the first x-forwarded-for hop, keyed with BOOKING_IP_PEPPER; never the raw IP', async () => {
+  for (const method of ['pay_now', 'pay_at_property']) {
+    const h = harness();
+    LOGS.length = 0;
+    const prop = method === 'pay_at_property' ? { property_id: PROP_PAP, property_title: 'Beta House', total_price: 240 } : {};
+    const r = await createOrder(h, orderBody({ payment_method: method, ...prop }), { ...SESSION, 'x-forwarded-for': '203.0.113.77, 10.0.0.1' });
+    assert.equal(r.status, 200, method);
+    const sent = h.db.rpcCalls[0].args.p_client_ip_hash;
+    assert.equal(sent, await hmacHex(ENV.BOOKING_IP_PEPPER, '203.0.113.77'), method);
+    assert.match(sent, /^[0-9a-f]{64}$/);
+    const everything = JSON.stringify(h.db.rpcCalls) + JSON.stringify(h.db.writes) + LOGS.join('\n');
+    assert.ok(!everything.includes('203.0.113.77'), 'raw IP never leaves the function');
+  }
+});
+
+test('LIMITS a missing BOOKING_IP_PEPPER does not block bookings: no IP hash is sent and the gap is logged', async () => {
+  const h = harness({ BOOKING_IP_PEPPER: undefined });
+  LOGS.length = 0;
+  const r = await createOrder(h, orderBody(), { ...SESSION, 'x-forwarded-for': '203.0.113.77' });
+  assert.equal(r.status, 200);
+  assert.equal(h.db.rpcCalls[0].args.p_client_ip_hash, null);
+  assert.ok(LOGS.some((l) => l.includes('BOOKING_IP_PEPPER is not set')));
+});
+
+test('LIMITS each refusal becomes its own response: code + retry_at/limit, no BOG call, no email, no row', async () => {
+  const cases: Array<[Row, number, Row]> = [
+    [{ message: 'ACCOUNT_BLOCKED', code: 'P0001', details: null }, 403, { error: 'ACCOUNT_BLOCKED' }],
+    [{ message: 'BOOKING_RATE_LIMITED', code: 'P0001', details: '{"scope": "account", "retry_at": "2099-01-01T12:34:56.789+04:00"}' }, 429, { error: 'BOOKING_RATE_LIMITED', retry_at: '2099-01-01T08:34:56.789Z' }],
+    [{ message: 'BOOKING_RATE_LIMITED', code: 'P0001', details: '{"scope": "ip", "retry_at": "2099-01-01T09:00:00+00:00"}' }, 429, { error: 'BOOKING_RATE_LIMITED', retry_at: '2099-01-01T09:00:00.000Z' }],
+    [{ message: 'BOOKING_PAUSED', code: 'P0001', details: '{"retry_at": "2099-01-02T07:00:00+00:00"}' }, 429, { error: 'BOOKING_PAUSED', retry_at: '2099-01-02T07:00:00.000Z' }],
+    [{ message: 'UNPAID_LIMIT', code: 'P0001', details: '{"limit": 2}' }, 409, { error: 'UNPAID_LIMIT', limit: 2 }],
+    [{ message: 'UNPAID_LIMIT', code: 'P0001', details: 'not json' }, 409, { error: 'UNPAID_LIMIT' }],
+  ];
+  for (const method of ['pay_now', 'pay_at_property']) {
+    for (const [err, status, body] of cases) {
+      const h = harness();
+      h.db.limitError = err;
+      const prop = method === 'pay_at_property' ? { property_id: PROP_PAP, property_title: 'Beta House', total_price: 240 } : {};
+      const r = await createOrder(h, orderBody({ payment_method: method, ...prop }));
+      assert.deepEqual([r.status, r.body], [status, body], `${method} ${err.message} ${err.details}`);
+      assert.equal(h.db.rows('bookings').length, 0);
+      assert.equal(h.net.bogCalls().length, 0);
+      assert.equal(h.net.emails().length, 0);
+      assert.ok(!JSON.stringify(r.body).includes('scope'), 'account-vs-IP is not disclosed');
+    }
+  }
+});
+
+test('LIMITS an unrelated database error is still the generic 500, not mistaken for a limit', async () => {
+  const h = harness();
+  h.db.limitError = { message: 'deadlock detected near UNPAID_LIMITS_TABLE', code: '40P01' };
+  const r = await createOrder(h, orderBody());
+  assert.deepEqual([r.status, r.body], [500, { error: 'Could not create the booking. Please try again.' }]);
 });

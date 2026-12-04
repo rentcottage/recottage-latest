@@ -23,6 +23,7 @@ import { localizeHostName } from '../../lib/hostNames';
 import { isStayUnavailable, parseUnavailableRanges, type UnavailableRange } from '../../lib/availability';
 import { buildListingSchema } from '../../lib/listingSchema';
 import { eligibilityFor, type BookingEligibility } from '../../lib/bookingEligibility';
+import { bookingLimitMessage } from '../../lib/bookingLimits';
 import { normalizeGeoPhone, formatGeoPhone } from '../../lib/otp';
 import { ensurePhoneVerification } from '../../hooks/useAuth';
 
@@ -533,11 +534,21 @@ export default function PropertyDetail() {
         }
       } else {
         let errMsg = `HTTP ${response.status}`;
+        let errData: { error?: string; retry_at?: string; limit?: number } = {};
         try {
-          const errData = await response.json();
+          errData = await response.json();
           errMsg = errData.error ?? errMsg;
         } catch {
           try { errMsg = await response.text(); } catch { /* ignore */ }
+        }
+        // Booking abuse limits (bog-payment → create_booking_checked). Each
+        // tells the guest what happened and what to do; nothing was created.
+        const limitMessage = bookingLimitMessage(errMsg, errData, t, lang);
+        if (limitMessage) {
+          setBookingError(limitMessage);
+          setSubmitStatus('error');
+          setBookingCaptchaToken('');
+          return;
         }
         // Someone else secured these dates first: no payment was started.
         if (response.status === 409 && errMsg === 'DATES_UNAVAILABLE') {

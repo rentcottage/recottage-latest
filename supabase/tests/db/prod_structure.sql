@@ -234,3 +234,20 @@ alter table storage.objects enable row level security;
 create policy exp_photo_all on storage.objects as PERMISSIVE for ALL to public using ((bucket_id = 'experience-photos'::text)) with check ((bucket_id = 'experience-photos'::text));
 create policy anon_upload_property_photos on storage.objects as PERMISSIVE for INSERT to public with check ((bucket_id = 'property-photos'::text));
 create policy public_read_property_photos on storage.objects as PERMISSIVE for SELECT to public using ((bucket_id = 'property-photos'::text));
+
+-- profiles and blocked_emails (columns as in production, 2026-12-04), read by
+-- assert_booking_allowed() in *_booking_abuse_limits.sql.
+create table if not exists public.profiles (
+  id uuid primary key,
+  full_name text, email text, role text not null default 'customer',
+  created_at timestamptz not null default now(),
+  first_name text, last_name text, avatar_url text, phone text,
+  phone_verified boolean not null default false
+);
+create table if not exists public.blocked_emails (
+  id uuid primary key default gen_random_uuid(),
+  email text not null, blocked_reason text,
+  blocked_at timestamptz not null default now(),
+  source text not null default 'deleted_from_supabase',
+  bounce_type text default 'permanent'
+);

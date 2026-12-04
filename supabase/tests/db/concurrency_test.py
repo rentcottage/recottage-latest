@@ -6,7 +6,7 @@ scenario uses real parallel connections (separate psql processes released
 together by an advisory-lock barrier) and is repeated REPEAT times.
 
   PSQL=/opt/homebrew/opt/postgresql@17/bin/psql PGHOST=/tmp/rcpg PGPORT=55432 \\
-    python3 supabase/tests/db/concurrency_test.py [path/to/migration.sql]
+    python3 supabase/tests/db/concurrency_test.py [migration.sql ...]
 
 The database `rc_booking_test` is dropped and recreated from bootstrap.sql,
 prod_structure.sql (structure only) and the migration. Exit code 0 = all pass.
@@ -23,7 +23,10 @@ ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 PSQL = os.environ.get('PSQL', 'psql')
 DB = os.environ.get('RC_TEST_DB', 'rc_booking_test')
 REPEAT = int(os.environ.get('REPEAT', '50'))
-MIGRATION = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'supabase', 'migrations', '20260917160000_booking_no_overlap.sql')
+MIGRATIONS = sys.argv[1:] or [
+    os.path.join(ROOT, 'supabase', 'migrations', '20260917160000_booking_no_overlap.sql'),
+    os.path.join(ROOT, 'supabase', 'migrations', '20261204120000_booking_abuse_limits.sql'),
+]
 BARRIER = 424242
 
 
@@ -53,7 +56,8 @@ def setup():
     run(f'create database {DB}', db='postgres')
     run_file(os.path.join(HERE, 'bootstrap.sql'))
     run_file(os.path.join(HERE, 'prod_structure.sql'))
-    run_file(MIGRATION)
+    for m in MIGRATIONS:
+        run_file(m)
 
 
 # ── Parallel execution with a barrier ─────────────────────────────────────────
@@ -103,7 +107,8 @@ def err_has(res, text):
 
 def booking_json(prop, ci, co, status='pending_host_approval', extra=''):
     return (f"'{{\"property_id\": \"{prop}\", \"check_in\": \"{ci}\", \"check_out\": \"{co}\", \"status\": \"{status}\", "
-            f"\"user_email\": \"guest@example.test\", \"property_title\": \"T\", \"guests\": 1, \"total_price\": 100{extra}}}'::jsonb")
+            f"\"user_email\": \"guest@example.test\", \"property_title\": \"T\", \"guests\": 1, \"total_price\": 100, "
+            f"\"customer_id\": \"{uuid.uuid4()}\"{extra}}}'::jsonb")  # a fresh account per booking: the abuse limits never interfere here
 
 
 def create_sql(prop, ci, co, status='pending_host_approval'):

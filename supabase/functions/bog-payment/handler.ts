@@ -530,6 +530,52 @@ function datesUnavailable() {
   return jsonErr('DATES_UNAVAILABLE', 409);
 }
 
+// ── Booking abuse limits (migration *_booking_abuse_limits.sql) ──────────────
+// create_booking_checked() refuses with one of these codes; DETAIL carries
+// JSON ({"retry_at"} or {"limit"}). Each becomes its own response so the page
+// can tell the guest what happened and when to try again — never a bare code.
+const LIMIT_RESPONSES: Record<string, number> = {
+  ACCOUNT_BLOCKED: 403,
+  BOOKING_RATE_LIMITED: 429,
+  BOOKING_PAUSED: 429,
+  UNPAID_LIMIT: 409,
+};
+
+function bookingLimitResponse(err: any): Response | null {
+  if (!err) return null;
+  const code = Object.keys(LIMIT_RESPONSES).find((c) => new RegExp(`\\b${c}\\b`).test(String(err.message ?? '')));
+  if (!code) return null;
+  let detail: Record<string, unknown> = {};
+  try { detail = JSON.parse(String(err.details ?? '{}')); } catch { /* no detail */ }
+  const body: Record<string, unknown> = { error: code };
+  if (typeof detail.retry_at === 'string') body.retry_at = new Date(detail.retry_at).toISOString();
+  if (typeof detail.limit === 'number') body.limit = detail.limit;
+  // The scope (account vs IP) is not sent: the guest's next step is the same.
+  return new Response(JSON.stringify(body), {
+    status: LIMIT_RESPONSES[code],
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+/**
+ * HMAC-SHA256 of the client IP (first hop of x-forwarded-for, as Supabase's
+ * edge saw it — the same source _shared/adminAuth.ts uses), keyed with the
+ * BOOKING_IP_PEPPER secret. The raw IP is never stored or logged; without the
+ * pepper the hash cannot be reversed by hashing all 2^32 IPv4 addresses.
+ * Returns null when the pepper is not configured — the booking still goes
+ * through, without the per-IP limit, and the gap is logged loudly.
+ */
+async function clientIpHash(req: Request, pepper: string | undefined): Promise<string | null> {
+  if (!pepper) {
+    console.error('[create-order] BOOKING_IP_PEPPER is not set: per-IP booking limit and IP record are OFF');
+    return null;
+  }
+  const ip = (req.headers.get('x-forwarded-for') ?? '').split(',')[0]?.trim() || 'unknown';
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pepper), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(ip)));
+  return [...mac].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /**
  * The single capture / release / refund implementation (used by internal-* and
  * by the paid-conflict path). Idempotent: an already refunded, released or
@@ -708,6 +754,7 @@ return async (req: Request) => {
     if (!captchaValid) {
       return jsonErr('CAPTCHA verification failed. Please refresh the page and try again.', 403);
     }
+    const ipHash = await clientIpHash(req, Deno.env.get('BOOKING_IP_PEPPER'));
 
     const {
       user_name, property_id: rawPropertyId, property_title,
@@ -910,9 +957,11 @@ return async (req: Request) => {
           host_offer_free_nights: appliedOffer?.free_nights ?? null,
           host_offer_discount_percent: appliedOffer?.discount_percent ?? null,
         },
+        p_client_ip_hash: ipHash,
       });
 
       if (isDatesConflict(dbError)) return datesUnavailable();
+      { const limited = bookingLimitResponse(dbError); if (limited) return limited; }
       if (dbError || !booking) {
         console.error('[create-order] booking insert failed');
         return jsonErr('Could not create the booking. Please try again.', 500);
@@ -967,9 +1016,11 @@ return async (req: Request) => {
         host_offer_free_nights: appliedOffer?.free_nights ?? null,
         host_offer_discount_percent: appliedOffer?.discount_percent ?? null,
       },
+      p_client_ip_hash: ipHash,
     });
 
     if (isDatesConflict(dbError)) return datesUnavailable();
+    { const limited = bookingLimitResponse(dbError); if (limited) return limited; }
     if (dbError || !booking) {
       console.error('[create-order] booking insert failed');
       return jsonErr('Could not create the booking. Please try again.', 500);
