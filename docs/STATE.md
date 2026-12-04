@@ -148,7 +148,7 @@ URL. n8n publishes the resulting public URL and later calls cleanup.
 URL, for one object path the edge function chose, valid two hours, refused if an
 object already exists (no upsert).
 
-### `n8n-data` v9 — seven actions (`record-post` added 2026-12-04)
+### `n8n-data` v10 — nine actions (`record-post`, `photo-sizes`, `record-photo-sizes` added 2026-12-04)
 
 | Action | Added | What it does |
 |---|---|---|
@@ -158,6 +158,7 @@ object already exists (no upsert).
 | `ig-image-upload-url` | **2026-12-03** | `{listing_id}` → single-use signed upload URL for `social-videos/ig-crops/<date>-<random>.jpg` (path chosen by the function, same code as `reel-upload-url`): the Instagram copy of a photo outside 4:5–1.91:1, centre-cropped by rentcottage-reels → `{path, upload_url, public_url, expires_in, generated_at}`. Bucket `social-videos` allows `image/jpeg` since then (migration `20261203140000`). |
 | `reel-cleanup` | **2026-09-20**, widened 2026-12-03 | deletes reels (`reels/*.mp4`) older than 3 days and Instagram images (`ig-crops/*.jpg`) older than 2 → `{deleted, scanned, generated_at}` |
 | `available-weekend` | **2026-09-21** | cottages still free for the coming weekend — see §1d |
+| `photo-sizes` / `record-photo-sizes` | **2026-12-04** (17:02:04 UTC, handler.ts `b9ce3a6c…`) | Photo measurement cache `ops.social_photo_sizes` (migration `20261204190000`), keyed by URL, **property-photos objects only**: they are uploaded with `upsert:false` and never rewritten, so a listing is measured again only when its photo URLs change. Only definitive results are stored (a size, or `empty file` / `not a readable image`); HTTP errors and timeouts are not. First measurement wins. Read/write ≤200 per call, through `social_photo_sizes_get/put` (service_role only). |
 | `record-post` | **2026-12-04** | `{slot, listing_id, platform, media_id, posted_at, run_url?}` → one row in `ops.social_posts` via `public.social_record_post()` (service_role only; idempotent per platform + media id) → `{recorded, id}`. Called by the rentcottage-reels platform jobs after each **live** publish. |
 
 `listings-for-social` also gained, across this cycle:
@@ -171,6 +172,13 @@ object already exists (no upsert).
   If the log is empty or unreadable it falls back to the plain rotation, with a
   `warning`, and never an error. Without `order` the response is byte-identical
   to before.
+- **`avoid_recent_days`** (2026-12-04, with the order only; 1..30, and
+  rentcottage-reels sends 7). Before the per-type order, it leaves out every
+  listing posted in **any** slot in the N days before `as_of`. The response adds
+  `avoid_recent_days` and `recently_posted`. If the log is down, nothing is
+  excluded and the rotation is used, as above. Nothing relaxes the exclusion:
+  with ~16 cottages posted a week out of 108 the pool cannot run dry, but a
+  small seasonal category can, and then the general list is used, as before.
 
 - **`min_photos`** (2026-09-20) — filters on the **de-duplicated** union of
   `cover_photo_url` and `photo_urls`; the cover is usually also the first photo.
@@ -320,7 +328,12 @@ and GitHub's cron arrives hours late and is discarded.
   - the weekend post is recorded but still chooses by availability;
   - simulated over 210 reel slots (735 days, real catalogue): every one of the
     83 reel-eligible cottages is used 2–3 times, and none repeats within 83
-    reels. Before: 78 of 83 used, 0–8 times, 13 repeats within 4 reels. The token is a fine-grained PAT stored in Vault as
+    reels. Before: 78 of 83 used, 0–8 times, 13 repeats within 4 reels.
+  - the same cottage in any two posts within 7 days: 179 in that simulation
+    before, 0 with the 7-day exclusion (rentcottage-reels `3db740c`), and the
+    per-type spread is unchanged.
+  - photo sizes come from the cache, and the run summary says
+    `Photo sizes: N from the cache, M measured, K newly stored`. The token is a fine-grained PAT stored in Vault as
   `github_actions_dispatch_token`. It is scoped to rentcottage-reels with
   Actions read/write and **expires 2027-12-02**, read from GitHub's expiry
   header on 2026-12-04.
