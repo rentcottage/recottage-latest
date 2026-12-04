@@ -17,7 +17,10 @@ Production, read-only (run from a checkout linked with `supabase link`):
   python3 supabase/tests/db/phone_verified_test.py --linked
 
   Fails if anon or authenticated can INSERT or UPDATE phone_verified, or if the
-  protecting trigger is missing or disabled. Run it after any change to
+  protecting trigger is missing or disabled — and, since Migration B
+  (20261204150000), the same for profiles.verification_method and
+  bookings.guest_verification_method plus their constraints and trigger.
+  Run it after any change to
   profiles' grants — this is the check that notices the permission coming back.
 
 Exit 0 = all pass.
@@ -46,6 +49,30 @@ select 'trigger profiles_protect_phone_verification missing or disabled',
        not exists (select 1 from pg_trigger
                     where tgrelid = 'public.profiles'::regclass
                       and tgname = 'profiles_protect_phone_verification'
+                      and tgenabled <> 'D')
+order by 1;
+"""
+
+# Production only (--linked), after 20261204150000_verification_method.sql:
+# the same walls around profiles.verification_method and
+# bookings.guest_verification_method, and the rules that keep the email path
+# off Georgian numbers. Every row must come back false.
+LINKED_METHOD_CHECK = """
+select r.role || ':' || p.priv || ' ' || c.col as what,
+       has_column_privilege(r.role, c.tbl, c.col, p.priv) as allowed
+  from (values ('anon'), ('authenticated')) r(role),
+       (values ('INSERT'), ('UPDATE')) p(priv),
+       (values ('public.profiles', 'verification_method'), ('public.bookings', 'guest_verification_method')) c(tbl, col)
+union all
+select 'constraint ' || n || ' missing or not validated',
+       not exists (select 1 from pg_constraint where conname = n and convalidated)
+  from unnest(array['profiles_verification_method_values', 'profiles_sms_method_is_the_flag',
+                    'profiles_sms_only_georgian', 'profiles_email_method_not_georgian']) n
+union all
+select 'trigger bookings_guest_verification_method missing or disabled',
+       not exists (select 1 from pg_trigger
+                    where tgrelid = 'public.bookings'::regclass
+                      and tgname = 'bookings_guest_verification_method'
                       and tgenabled <> 'D')
 order by 1;
 """
@@ -141,7 +168,8 @@ def assert_locked(rows):
 def linked():
     import tempfile
     with tempfile.NamedTemporaryFile('w', suffix='.sql', delete=False) as f:
-        f.write(PRIVILEGE_CHECK)
+        f.write(PRIVILEGE_CHECK.strip().rstrip(';').replace('order by 1', '')
+                + '\nunion all\n' + LINKED_METHOD_CHECK.strip().rstrip(';').replace('order by 1', '') + '\norder by 1;')
     try:
         p = subprocess.run(['supabase', 'db', 'query', '--linked', '-f', f.name], capture_output=True, text=True, cwd=ROOT)
     finally:
@@ -151,8 +179,13 @@ def linked():
         return 1
     data = json.loads(p.stdout)
     rows = {r['what']: r['allowed'] for r in data['rows']}
+    base = {w: a for w, a in rows.items() if w.startswith(('anon:', 'authenticated:', 'trigger profiles_')) and ' ' not in w.split(':', 1)[1]}
+    base.update({w: a for w, a in rows.items() if w.startswith('trigger profiles_')})
     try:
-        assert_locked(rows)
+        assert_locked(base)
+        leaks = [w for w, a in rows.items() if a]
+        assert len(rows) == 5 + 8 + 4 + 1, f'expected 18 checks, got {len(rows)}'
+        assert not leaks, 'not locked: ' + ', '.join(leaks)
     except AssertionError as e:
         print(f'FAIL  production: {e}')
         return 1
