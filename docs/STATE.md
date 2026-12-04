@@ -1,14 +1,18 @@
 # RentCottage — deployed state
 
-Snapshot taken 2026-09-21 (end of day). `main` = `origin/main` = **3c71203**.
-Updated 2026-12-04: §1g (phone verification, phase 2, test account, shared numbers). Updated 2026-09-26: §2 item 17 (the nightly rebuild is live), the §1a reels
-render fix, and new open items 20–21.
+First snapshot taken 2026-09-21. Updated 2026-09-26 (§2 item 17, §1a render
+fix, items 20–21), 2026-12-04 (§1g phone verification), and **2026-12-04
+morning**: the header, the §1a bucket types, §1b (social posting now runs on
+GitHub Actions dispatched by pg_cron, not n8n) and §2a.
 
-> **Current state, verified 2026-09-26.** **105 approved listings**
-> (`public_properties`). The live sitemap has **144 URLs**, 105 of them
-> `/property/`, and the database and sitemap ids were compared both ways and
-> **match exactly**. Production was last rebuilt by the `nightly-rebuild`
-> deploy hook (§2 item 17). `rentcottage-reels` `main` = `1a440e4`.
+> **Current state, verified 2026-12-04 ~07:40 UTC.** **108 approved
+> listings** (`public_properties`). The live sitemap has **145 URLs**, 108 of
+> them `/property/`, static `<lastmod>` 2026-12-03 (the overnight build).
+> `recottage-latest` `main` = `origin/main` = `98e3408` before this edit.
+> `rentcottage-reels` `main` = `e1e6408`. Social posting and the nightly
+> rebuild are dispatched by Supabase pg_cron and run on GitHub Actions — §1b.
+> Commit hashes in this block go stale with every push: check `git log`
+> rather than trusting them.
 
 **This file is now COMMITTED** (2026-09-21, by owner request). It was
 previously untracked and deliberately uncommitted; that convention has been
@@ -112,9 +116,10 @@ service-role only. Admin endpoints share a hashed-IP failure throttle
 (`admin_auth_failures`, 10 per 15 min → 429); `n8n-data` uses the same table
 under a separate key namespace so the two can never lock each other out.
 
-### Cron (unchanged, fingerprint stable)
+### Cron — booking jobs (fingerprint stable)
 
-All three still `active`. Nothing in the reels work touched Cron.
+These three booking jobs are still `active`. The six `social-*` jobs added on
+2026-12-03 are listed in §1b.
 
 | Job | Schedule | `md5(command)` |
 |---|---|---|
@@ -167,9 +172,13 @@ influence it** — that is the property the tests pin hardest.
 ### Bucket `social-videos`
 
 ```
-public = true      file_size_limit = 52428800 (50 MB)     allowed_mime_types = {video/mp4}
+public = true      file_size_limit = 52428800 (50 MB)     allowed_mime_types = {video/mp4, image/jpeg}
 policies: social_videos_public_read  (SELECT only)  ← the only one
 ```
+
+(Verified live 2026-12-04. `image/jpeg` was added on 2026-12-03 by migration
+`20261203140000` for the Instagram crops under `ig-crops/`; before that the
+bucket allowed `video/mp4` only.)
 
 No INSERT / UPDATE / DELETE policy exists, by design: a signed upload is
 authorised by its own token, not by RLS, so the **absence** of a write policy is
@@ -250,18 +259,49 @@ the run concluded `success` first.
 
 ---
 
-## 1b. Live n8n workflows — *owner-reported, not verified from this machine*
+## 1b. Social posting and the nightly rebuild — GitHub Actions, dispatched by pg_cron
 
-| Workflow | Schedule | Destination |
-|---|---|---|
-| Daily photo post (seasonal) | 11:00 daily | Instagram + Facebook |
-| Daily photo post | 20:00 daily | Instagram + Facebook |
-| Reels | **Tue + Fri 18:00** | Instagram + Facebook |
+**n8n no longer posts anything.** Since the cutover on **2026-11-30** the
+posts and the nightly rebuild run as GitHub Actions workflows in the private
+repo `rentcottage/rentcottage-reels` (`social.yml`, `nightly-rebuild.yml`;
+settings in `config/social.yml`, docs in `social/README.md`). Verified
+2026-12-04 from the workflow files, the run history and `cron.job`.
 
-Timezone not recorded — confirm whether these are Asia/Tbilisi or the n8n
-instance's UTC before reasoning about overlap with Cron.
+| Slot | Tbilisi | UTC cron | Days | What |
+|---|---|---|---|---|
+| `morning` | 11:10 | `10 7 * * *` | daily | photo post, seasonal |
+| `reel` | 18:10 | `10 14 * * *` | Tue, Fri | 15.6 s reel, rendered in the run |
+| `weekend` | 19:10 | `10 15 * * *` | Thu | "free this weekend" (`available-weekend`) |
+| `evening` | 20:10 | `10 16 * * *` | every day except Thu | photo post, not seasonal |
+| rebuild | 03:10 | `10 23 * * *` | daily | POSTs the Vercel deploy hook |
 
-> No posting to Instagram or Facebook was performed or tested from this machine.
+Every slot fires daily and the run itself checks the slot's days, so a run on
+an off day ends with the notice "thu is not one of evening's days" and posts
+nothing. That is expected.
+
+**Two triggers per slot, on purpose.** GitHub's own scheduler dropped or
+delayed crons by 13–22 h on 2026-11-30 → 12-02, so Supabase **pg_cron** also
+dispatches every slot at the same minute (migration `20261203120000`, jobs
+`social-morning`, `social-reel`, `social-weekend`, `social-evening`,
+`social-rebuild`, plus `social-dispatch-check` every minute). The GitHub
+crons stay as a backup. A slot posts **at most once**: there is a per-slot
+concurrency group, a cross-run check in `social/lib/dedupe.js`, and a **2 h
+staleness limit** ("too late to post"). In practice pg_cron gets there first
+and GitHub's cron arrives hours late and is discarded.
+
+- Dispatch log: `select * from ops.social_dispatch_status;` (`accepted` =
+  GitHub answered 204). The token is a fine-grained PAT stored in Vault as
+  `github_actions_dispatch_token`. It is scoped to rentcottage-reels with
+  Actions read/write and **expires 2027-12-02**, read from GitHub's expiry
+  header on 2026-12-04.
+- Posting is live only while the repo variable `SOCIAL_LIVE` is `"true"`
+  **and** the slot is `enabled` in `config/social.yml`.
+- Failures end as a **failed** run, which GitHub emails about. Telegram is
+  optional.
+- ⚠️ **The rebuild has no staleness guard.** A late GitHub cron still POSTs
+  the hook, so 2026-12-03 got an extra production build at 22:03 UTC next to
+  the 23:10 pg_cron one. It is harmless, because the alias flip is atomic
+  (§2 item 17), but it is not deduplicated the way the posts are.
 
 ---
 
@@ -962,8 +1002,15 @@ The owner's in-progress frontend work lives on the **local-only** branch
 **`wip/owner-frontend`** (commit `6838f16`, 33 files: frontend, i18n, and the
 whole of `docs/`).
 
-- It has **no upstream** and **must never be pushed**.
-- `main` is clean and equals `origin/main`.
+- It has **no upstream** and **must never be pushed**. Last checked
+  2026-12-04: still `6838f16`, no upstream, no `wip*` branch on origin, and
+  no remote branch contains the commit.
+- **Don't assume `main` equals `origin/main`. Check it.** On 2026-12-04 the
+  local `main` was 13 commits behind until it was fast-forwarded. Run `git
+  fetch && git status -sb` first. The working tree also holds untracked
+  owner files (`docs/booking-com-dead-links.md`,
+  `docs/seo-baseline-2026-09-21.md`, `preview-higgsfield/`) and a stash
+  (`feat/cottage-cards WIP`). Leave them alone.
 - `docs/STATE.md` is **now tracked on `main`** (committed 2026-09-21 by owner
   request). **The other twelve files in `docs/` remain untracked and live only
   on `wip/owner-frontend`**; they are not in the working tree. Restore them
