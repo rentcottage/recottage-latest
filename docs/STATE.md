@@ -3,7 +3,8 @@
 First snapshot taken 2026-09-21. Updated 2026-09-26 (§2 item 17, §1a render
 fix, items 20–21), 2026-12-04 (§1g phone verification), and **2026-12-04
 morning**: the header, the §1a bucket types, §1b (social posting now runs on
-GitHub Actions dispatched by pg_cron, not n8n) and §2a.
+GitHub Actions dispatched by pg_cron, not n8n) and §2a; 2026-12-04 ~08:45 UTC:
+**§1h booking abuse limits live**, §2 items 25–27.
 
 > **Current state, verified 2026-12-04 ~07:40 UTC.** **108 approved
 > listings** (`public_properties`). The live sitemap has **145 URLs**, 108 of
@@ -852,6 +853,49 @@ in the admin user list. `email` mirrors `auth.users.email`; the profile page
 deliberately no longer writes it. Lock either down the same way before
 anything starts trusting it — §2 item 22.
 
+## 1h. Booking abuse limits — live 2026-12-04
+
+Why: the May–June fake bookings (pay-at-property bursts of 4–5 from two
+accounts, host contacts revealed twice). Migration
+`20261204120000_booking_abuse_limits.sql`, applied 08:25:16 UTC; bog-payment
+deployed 08:26:32 UTC (handler.ts sha256 `3b2c760c…`, matches `main`).
+Frontend first (`5881e0c`, Vercel). The migration→deploy window was 76 s;
+the old bog-payment's one-argument call was verified to reach the new
+function over PostgREST throughout.
+
+All in `create_booking_checked(p_booking, p_client_ip_hash, p_test_hatch_skip_limits)`,
+under per-account → per-IP → per-property locks:
+
+| Refusal | Rule | HTTP |
+|---|---|---|
+| `ACCOUNT_BLOCKED` | email in `blocked_emails` with `kind = 'admin_ban'` | 403 |
+| `BOOKING_RATE_LIMITED` | ≥5 bookings/h per account, ≥10/h per hashed IP | 429 + `retry_at` |
+| `BOOKING_PAUSED` | 3 abandoned card orders in 24 h → 24 h after the third | 429 + `retry_at` |
+| `UNPAID_LIMIT` | live unpaid: **3** SMS-verified, **1** otherwise; confirmed pay-at-property counts from 30 days before check-in; SMS accounts' card holds never count and a new SMS card booking skips this check | 409 + `limit` |
+
+- Agencies (validated `corporate_id`) skip everything but the ban.
+- **IP:** HMAC-SHA256(first XFF hop, secret `BOOKING_IP_PEPPER`) in
+  `booking_client_meta` (service role only). Missing pepper → bookings
+  continue without the IP limit, logged.
+- **`blocked_emails.kind`** (`admin_ban` / `admin_cleanup` / `bounce`),
+  backfilled 5 / 1 / 1. Trigger `blocked_emails_kind`: admin sources
+  (`deleted_from_supabase`, `manual_block`) set `admin_ban`; a bounce never
+  demotes or rewrites an admin row. All kinds still suppress email.
+- **TEST HATCH:** secret `BOOKING_LIMITS_TEST_HATCH_ACCOUNTS` (comma-separated
+  account uuids) skips rate/abandoned/unpaid, never the ban; logged and
+  recorded in `booking_limit_test_hatch_uses`. **Unset = closed** (as of rollout).
+- Guest messages (en/ka/ru) in `src/lib/bookingLimits.ts` +
+  `property.detail.*`; each says what happened, what to do, "Nothing was charged".
+- Live check 08:43 UTC on the test listing `0ea55fdd` (owner account, 3 seeded
+  requests, 4th via the site after hCaptcha): refused with the `UNPAID_LIMIT`
+  message, nothing written. Listing was approved 08:41–08:44 for the check,
+  then hidden again; the 3 seed rows deleted.
+- Tests: `supabase/tests/db/booking_limits_test.py` (local PG17),
+  `concurrency_test.py`, bog-payment `handler.test.ts`,
+  `tests/frontend/bookingLimits.test.ts`.
+
+---
+
 ## 2. Open follow-ups
 
 1. **Cancelled pay-now test** — the cancelled pay-now booking attempt was never
@@ -993,6 +1037,24 @@ anything starts trusting it — §2 item 22.
     old site builder that RentCottage no longer uses, holding guest names,
     emails and messages. Move the form to our own endpoint (e.g. an Edge
     Function sending through the same mail provider as booking emails).
+25. **Control 7 — host contacts revealed too early (not built).** On host
+    approval `booking-handler` calls `revealContactsForBooking` at once,
+    paid or not, however far off check-in (how the May attacker got two
+    hosts' details). Change: reveal at approval only if the booking is paid
+    or the guest is SMS-verified; otherwise send the host's contacts with
+    the existing night-before email, only if the booking is still confirmed
+    — **including unpaid pay-at-property stays** (owner decision 2026-12-04:
+    the host must reach a guest arriving tomorrow). The host still gets the
+    guest's details as today. One rule, tested both ways; booking-handler
+    deploy with hash check.
+26. **Phase 3 (foreign guests) is next; Migration A (`phone_key`) was parked
+    until §1h was live — it is now.** Control 1: email-method guests pay by
+    card only. The two pay-at-property-only listings are Twin Villa in
+    Sager (`89ab859e`) and კოტეჯი ჟა ღე (`9da5f832`), both 0 bookings.
+27. **Future admin "cleanup" deletions become bans** (§1h): the admin panel
+    has no way to mark a delete as housekeeping, so any new
+    delete-user/block-email row is `admin_ban`. Only the April `unconfirmed`
+    row is `admin_cleanup`.
 
 ---
 
