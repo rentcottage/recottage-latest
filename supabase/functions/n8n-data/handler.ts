@@ -401,6 +401,41 @@ export function pickRotating<T extends { id: string }>(rows: T[], count: number,
     .map((s) => s.row);
 }
 
+// ── Posts log (migration 20261204170000_social_posts_log.sql) ────────────────
+//
+// What was actually published, one row per platform, written by the
+// rentcottage-reels platform jobs (record-post) and read here for
+// least-recently-posted ordering. The table is in `ops`; this function only
+// reaches it through two service_role-only SQL functions.
+
+export const POST_SLOTS = ['morning', 'evening', 'weekend', 'reel'] as const;
+export const POST_PLATFORMS = ['facebook', 'instagram'] as const;
+export const RECORD_POST_RPC = 'social_record_post';
+export const LAST_POSTED_RPC = 'social_last_posted';
+const MEDIA_ID_RE = /^[0-9_]{1,64}$/;
+const RUN_URL_RE = /^https:\/\/github\.com\/rentcottage\/rentcottage-reels\/actions\/runs\/\d+(\/attempts\/\d+)?$/;
+/** How far `as_of` may be from now: a slot only ever looks back to its own time today. */
+const AS_OF_WINDOW_MS = 8 * 86_400_000;
+
+/**
+ * Least recently posted first. A listing's recency is the UTC DAY it was last
+ * posted (never posted = before everything); listings with the same day — in
+ * particular all never-posted ones — keep the daily rotation (rotationScore)
+ * among themselves, then id. With no history this is exactly pickRotating's
+ * order.
+ */
+export function orderLeastRecentlyPosted<T extends { id: string }>(rows: T[], lastPosted: Map<string, string>, seed: number): T[] {
+  const day = (id: string): number => {
+    const t = lastPosted.get(id);
+    const ms = t ? Date.parse(t) : NaN;
+    return Number.isFinite(ms) ? Math.floor(ms / 86_400_000) : -Infinity;
+  };
+  return [...rows]
+    .map((row) => ({ row, d: day(row.id), s: rotationScore(row.id, seed) }))
+    .sort((a, b) => (a.d === b.d ? 0 : a.d < b.d ? -1 : 1) || (a.s - b.s) || (a.row.id < b.row.id ? -1 : 1))
+    .map((x) => x.row);
+}
+
 function asString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
@@ -721,21 +756,113 @@ const listingsForSocial: Action = async (body, { db, now }) => {
     excludeIds = body.exclude_ids as string[];
   }
 
+  // Optional: least recently posted first (by the given slots' history), the
+  // daily rotation as the tie-break. Without `order` nothing changes.
+  const order = body.order === undefined ? 'rotation' : body.order;
+  if (order !== 'rotation' && order !== 'least_recently_posted') throw new HttpError(400, 'Invalid order');
+  let postedSlots: string[] = [];
+  let asOf = now();
+  if (order === 'least_recently_posted') {
+    if (!Array.isArray(body.posted_slots) || body.posted_slots.length < 1 || body.posted_slots.length > POST_SLOTS.length
+        || !body.posted_slots.every((s: unknown) => typeof s === 'string' && (POST_SLOTS as readonly string[]).includes(s))) {
+      throw new HttpError(400, 'Invalid posted_slots');
+    }
+    postedSlots = [...new Set(body.posted_slots as string[])];
+    if (body.as_of !== undefined) {
+      const t = typeof body.as_of === 'string' ? Date.parse(body.as_of) : NaN;
+      if (!Number.isFinite(t) || Math.abs(t - now().getTime()) > AS_OF_WINDOW_MS) throw new HttpError(400, 'Invalid as_of');
+      asOf = new Date(t);
+    }
+  } else if (body.posted_slots !== undefined || body.as_of !== undefined) {
+    throw new HttpError(400, 'posted_slots and as_of need order least_recently_posted');
+  }
+
   const candidates = await candidateListings(db, {
     category, region, minPhotos, excluded: new Set(excludeIds),
   });
 
   const seed = rotationSeed(now());
-  const listings = pickRotating(candidates as { id: string }[], count, seed)
-    .map((row) => publicListing(row as Row));
+  if (order === 'rotation') {
+    const listings = pickRotating(candidates as { id: string }[], count, seed)
+      .map((row) => publicListing(row as Row));
+    return {
+      generated_at: now().toISOString(),
+      rotation_seed: seed,
+      available: candidates.length,
+      returned: listings.length,
+      listings,
+    };
+  }
+
+  // The log must never stop a post: unreachable or empty → today's rotation,
+  // with a warning the caller surfaces.
+  let lastPosted = new Map<string, string>();
+  let warning: string | null = null;
+  try {
+    if (typeof db.rpc !== 'function') throw new Error('no rpc');
+    const { data, error } = await db.rpc(LAST_POSTED_RPC, { p_slots: postedSlots, p_before: asOf.toISOString() });
+    if (error || !Array.isArray(data)) throw new Error('rpc failed');
+    for (const r of data as Row[]) {
+      if (typeof r.listing_id === 'string' && typeof r.last_posted_at === 'string') lastPosted.set(r.listing_id, r.last_posted_at);
+    }
+    if (lastPosted.size === 0) warning = `the posts log has no ${postedSlots.join('/')} posts before ${asOf.toISOString()}; daily rotation used`;
+  } catch {
+    lastPosted = new Map();
+    warning = 'the posts log could not be read; daily rotation used';
+  }
+  const ordered = lastPosted.size > 0
+    ? orderLeastRecentlyPosted(candidates as { id: string }[], lastPosted, seed)
+    : pickRotating(candidates as { id: string }[], candidates.length, seed);
+  const picked = ordered.slice(0, count) as Row[];
+  const listings = picked.map((row) => ({
+    ...publicListing(row),
+    last_posted_at: lastPosted.get(String(row.id)) ?? null,
+  }));
 
   return {
     generated_at: now().toISOString(),
     rotation_seed: seed,
+    ordering: lastPosted.size > 0 ? 'least_recently_posted' : 'rotation',
+    posted_slots: postedSlots,
+    as_of: asOf.toISOString(),
+    history: lastPosted.size,
+    ...(warning ? { warning } : {}),
     available: candidates.length,
     returned: listings.length,
     listings,
   };
+};
+
+/**
+ * b3) Record one published post (rentcottage-reels platform jobs, after a
+ * successful publish). Idempotent per platform + media id.
+ */
+const recordPost: Action = async (body, { db }) => {
+  const slot = asString(body.slot);
+  if (!slot || !(POST_SLOTS as readonly string[]).includes(slot)) throw new HttpError(400, 'Invalid slot');
+  const listingId = asString(body.listing_id);
+  if (!listingId || !UUID_RE.test(listingId)) throw new HttpError(400, 'Invalid listing_id');
+  const platform = asString(body.platform);
+  if (!platform || !(POST_PLATFORMS as readonly string[]).includes(platform)) throw new HttpError(400, 'Invalid platform');
+  const mediaId = asString(body.media_id);
+  if (!mediaId || !MEDIA_ID_RE.test(mediaId)) throw new HttpError(400, 'Invalid media_id');
+  const postedAt = typeof body.posted_at === 'string' ? Date.parse(body.posted_at) : NaN;
+  if (!Number.isFinite(postedAt)) throw new HttpError(400, 'Invalid posted_at');
+  let runUrl: string | null = null;
+  if (body.run_url !== undefined && body.run_url !== null) {
+    runUrl = asString(body.run_url);
+    if (!runUrl || !RUN_URL_RE.test(runUrl)) throw new HttpError(400, 'Invalid run_url');
+  }
+  if (typeof db.rpc !== 'function') throw new HttpError(500, 'Request failed');
+  const { data, error } = await db.rpc(RECORD_POST_RPC, {
+    p_slot: slot, p_listing_id: listingId, p_platform: platform, p_media_id: mediaId,
+    p_posted_at: new Date(postedAt).toISOString(), p_run_url: runUrl,
+  });
+  if (error) {
+    if (/SOCIAL_POST_TIME/.test(String(error.message ?? ''))) throw new HttpError(400, 'Invalid posted_at');
+    throw new HttpError(500, 'Request failed');
+  }
+  return { recorded: true, id: typeof data === 'number' ? data : Number(data) || null, returned: 1 };
 };
 
 /**
@@ -897,6 +1024,7 @@ const reelCleanup: Action = async (_body, { now, storage }) => {
 export const ACTIONS: Record<string, Action> = {
   'weekly-report': weeklyReport,
   'listings-for-social': listingsForSocial,
+  'record-post': recordPost,
   'available-weekend': availableWeekend,
   'reel-upload-url': reelUploadUrl,
   'ig-image-upload-url': igImageUploadUrl,

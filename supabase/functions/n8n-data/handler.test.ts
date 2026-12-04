@@ -56,6 +56,9 @@ import {
   shortDescription,
   tbilisiDate,
   type UnavailableRange,
+  LAST_POSTED_RPC,
+  RECORD_POST_RPC,
+  orderLeastRecentlyPosted,
 } from './handler.ts';
 import { FAILURES_TABLE, MAX_FAILURES, clientKey } from '../_shared/adminAuth.ts';
 // The property page's own availability rule. available-weekend must agree with
@@ -122,8 +125,29 @@ class FakeDb {
    * it does NOT re-derive anything, because in production that derivation is
    * SQL (see the migration) and is not this function's to make.
    */
+  /** The posts log (ops.social_posts) as the two SQL functions see it. */
+  posts: Row[] = [];
+  postsLog: 'ok' | 'error' | 'throw' = 'ok';
   rpc(fn: string, args: Row) {
     this.rpcCalls.push({ fn, args });
+    if (fn === LAST_POSTED_RPC) {
+      if (this.postsLog === 'throw') throw new Error('network down');
+      if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'relation does not exist' } });
+      const before = Date.parse(String(args.p_before));
+      const last = new Map<string, string>();
+      for (const p of this.posts) {
+        if (!(args.p_slots as string[]).includes(p.slot) || Date.parse(p.posted_at) >= before) continue;
+        if (!last.has(p.listing_id) || Date.parse(p.posted_at) > Date.parse(last.get(p.listing_id)!)) last.set(p.listing_id, p.posted_at);
+      }
+      return Promise.resolve({ data: [...last].map(([listing_id, last_posted_at]) => ({ listing_id, last_posted_at, posts: 1 })), error: null });
+    }
+    if (fn === RECORD_POST_RPC) {
+      if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'insert failed host=10.0.0.9' } });
+      const dup = this.posts.findIndex((p) => p.platform === args.p_platform && p.media_id === args.p_media_id);
+      if (dup >= 0) return Promise.resolve({ data: dup + 1, error: null });
+      this.posts.push({ slot: args.p_slot, listing_id: args.p_listing_id, platform: args.p_platform, media_id: args.p_media_id, posted_at: args.p_posted_at, run_url: args.p_run_url });
+      return Promise.resolve({ data: this.posts.length, error: null });
+    }
     const id = String(args?.p_property_id ?? '');
     if (this.failRpcFor.has(id)) {
       return Promise.resolve({ data: null, error: { message: 'rpc blew up host=10.0.0.9 password=hunter2' } });
@@ -388,9 +412,9 @@ test('ROUTING GET → 405, unknown action → 400, bad JSON → 400', async () =
   assert.equal(h.db.calls.length, 0, 'no action ran');
 });
 
-test('ROUTING the whitelist holds exactly the six actions', () => {
+test('ROUTING the whitelist holds exactly the seven actions', () => {
   assert.deepEqual(Object.keys(ACTIONS).sort(), [
-    'available-weekend', 'ig-image-upload-url', 'listings-for-social', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
+    'available-weekend', 'ig-image-upload-url', 'listings-for-social', 'record-post', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
   ]);
 });
 
@@ -1836,4 +1860,140 @@ test('CLEANUP isExpiredObject applies the rule it is given and nothing looser', 
   assert.equal(isExpiredObject({ ...old, name: `../${old.name}` }, NOW, IG_IMAGE_NAME_RE, 2), false);
   assert.equal(isExpiredObject({ ...old, id: null }, NOW, IG_IMAGE_NAME_RE, 2), false);
   assert.equal(isExpiredObject({ ...old, created_at: 'soon' }, NOW, IG_IMAGE_NAME_RE, 2), false);
+});
+
+// ── Posts log: record-post and least-recently-posted ordering ────────────────
+
+const LRP = { action: 'listings-for-social', count: 10, order: 'least_recently_posted', posted_slots: ['reel'] };
+const ids = (r: { body: Row }) => (r.body.listings as Row[]).map((l) => l.id as string);
+const daysAgo = (d: number, h = 0) => new Date(NOW.getTime() - d * 86_400_000 - h * 3_600_000).toISOString();
+
+test('LRP with an empty log: exactly today\'s rotation order, plus a warning', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = await h.call({ action: 'listings-for-social', count: 10 });
+  const lrp = await h.call(LRP);
+  assert.equal(lrp.status, 200);
+  assert.deepEqual(ids(lrp), ids(plain));
+  assert.equal(lrp.body.ordering, 'rotation');
+  assert.match(String(lrp.body.warning), /no reel posts/);
+});
+
+test('LRP with the log unreachable (error or throw): rotation order, a warning, never a failure', async () => {
+  for (const mode of ['error', 'throw'] as const) {
+    const h = harness();
+  h.db.listings = listingRows(10);
+    h.db.postsLog = mode;
+    const plain = await h.call({ action: 'listings-for-social', count: 10 });
+    const lrp = await h.call(LRP);
+    assert.equal(lrp.status, 200, mode);
+    assert.deepEqual(ids(lrp), ids(plain), mode);
+    assert.equal(lrp.body.ordering, 'rotation');
+    assert.match(String(lrp.body.warning), /could not be read/);
+    assert.ok(!JSON.stringify(lrp.body).includes('10.0.0.9') && !JSON.stringify(lrp.body).includes('relation'), 'no internals leak');
+  }
+});
+
+test('LRP: never-posted first (in rotation order), then oldest post first; same-day posts tie on the rotation', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = ids(await h.call({ action: 'listings-for-social', count: 10 }));
+  const [a, b, c, d] = plain;   // the four that would lead today's rotation
+  h.db.posts.push(
+    { slot: 'reel', listing_id: a, platform: 'facebook', media_id: '1', posted_at: daysAgo(1) },
+    { slot: 'reel', listing_id: b, platform: 'facebook', media_id: '2', posted_at: daysAgo(10) },
+    { slot: 'reel', listing_id: c, platform: 'instagram', media_id: '3', posted_at: daysAgo(3, 1) },
+    { slot: 'reel', listing_id: d, platform: 'instagram', media_id: '4', posted_at: daysAgo(3, 2) },
+  );
+  const r = await h.call(LRP);
+  const got = ids(r);
+  assert.equal(r.body.ordering, 'least_recently_posted');
+  assert.equal(r.body.warning, undefined);
+  assert.deepEqual(got.slice(0, 6), plain.slice(4, 10), 'the 6 never-posted, in today\'s rotation order');
+  assert.deepEqual(got.slice(6), [b, c, d, a], '10 days ago, then the two from 3 days ago (rotation decides: c before d), then yesterday');
+  assert.equal((r.body.listings as Row[])[6].last_posted_at, daysAgo(10));
+  assert.equal((r.body.listings as Row[])[0].last_posted_at, null);
+});
+
+test('LRP counts only the named slots, and only posts before as_of', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = ids(await h.call({ action: 'listings-for-social', count: 10 }));
+  h.db.posts.push(
+    { slot: 'morning', listing_id: plain[0], platform: 'facebook', media_id: '10', posted_at: daysAgo(0, 1) },
+    { slot: 'reel', listing_id: plain[1], platform: 'facebook', media_id: '11', posted_at: daysAgo(0, 1) },
+  );
+  const reel = ids(await h.call(LRP));
+  assert.equal(reel[0], plain[0], 'a morning post does not count for reels');
+  assert.equal(reel[9], plain[1]);
+  const photos = ids(await h.call({ ...LRP, posted_slots: ['morning', 'evening'] }));
+  assert.equal(photos[9], plain[0]);
+  const before = await h.call({ ...LRP, as_of: daysAgo(0, 2) });
+  assert.deepEqual(ids(before), plain, 'posts at/after as_of are invisible: a later slot recomputing an earlier one sees what it saw');
+  assert.equal(h.db.rpcCalls.at(-1)!.args.p_before, daysAgo(0, 2));
+});
+
+test('LRP still honours exclude_ids, filters and count', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = ids(await h.call({ action: 'listings-for-social', count: 10 }));
+  const r = await h.call({ ...LRP, count: 3, exclude_ids: [plain[0]] });
+  assert.deepEqual(ids(r), plain.slice(1, 4));
+  assert.equal(r.body.returned, 3);
+});
+
+test('LRP rejects bad options; plain calls are unchanged byte for byte', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  for (const bad of [
+    { order: 'newest' }, { order: 'least_recently_posted' }, { order: 'least_recently_posted', posted_slots: [] },
+    { order: 'least_recently_posted', posted_slots: ['brunch'] }, { order: 'least_recently_posted', posted_slots: 'reel' },
+    { order: 'least_recently_posted', posted_slots: ['reel'], as_of: 'yesterday' },
+    { order: 'least_recently_posted', posted_slots: ['reel'], as_of: daysAgo(30) },
+    { posted_slots: ['reel'] }, { as_of: daysAgo(0) },
+  ]) {
+    const r = await h.call({ action: 'listings-for-social', ...bad });
+    assert.equal(r.status, 400, JSON.stringify(bad));
+  }
+  const plain = await h.call({ action: 'listings-for-social', count: 2 });
+  assert.deepEqual(Object.keys(plain.body), ['generated_at', 'rotation_seed', 'available', 'returned', 'listings']);
+  assert.ok(!('last_posted_at' in (plain.body.listings as Row[])[0]));
+});
+
+test('orderLeastRecentlyPosted with no history is pickRotating', () => {
+  const rows = listingRows(30).map((r) => ({ id: r.id as string }));
+  for (const seed of [1, 20789, 20791]) {
+    assert.deepEqual(orderLeastRecentlyPosted(rows, new Map(), seed), pickRotating(rows, 30, seed));
+  }
+});
+
+const REC = { action: 'record-post', slot: 'reel', listing_id: '9654b65a-36c1-48f0-9327-0ef68fcf9735', platform: 'instagram', media_id: '18107741456031747', posted_at: NOW.toISOString(), run_url: 'https://github.com/rentcottage/rentcottage-reels/actions/runs/47351051138' };
+
+test('record-post stores one post; the same media id again is a no-op', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const r = await h.call(REC);
+  assert.deepEqual([r.status, r.body.recorded, r.body.id], [200, true, 1]);
+  assert.equal((await h.call(REC)).body.id, 1);
+  assert.equal(h.db.posts.length, 1);
+  assert.deepEqual(h.db.rpcCalls[0], { fn: RECORD_POST_RPC, args: { p_slot: 'reel', p_listing_id: REC.listing_id, p_platform: 'instagram', p_media_id: REC.media_id, p_posted_at: REC.posted_at, p_run_url: REC.run_url } });
+  const fb = await h.call({ ...REC, platform: 'facebook', media_id: '29319200204403094', run_url: undefined });
+  assert.equal(fb.status, 200);
+  assert.equal(h.db.posts[1].run_url, null);
+});
+
+test('record-post validates every field; a database error is a generic 500', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  for (const bad of [
+    { slot: 'brunch' }, { slot: undefined }, { listing_id: 'nope' }, { platform: 'tiktok' }, { media_id: 'abc' }, { media_id: '1'.repeat(65) },
+    { posted_at: 'soon' }, { posted_at: undefined }, { run_url: 'https://evil.test/actions/runs/1' }, { run_url: 'https://github.com/rentcottage/other/actions/runs/1' },
+  ]) {
+    const r = await h.call({ ...REC, ...bad });
+    assert.equal(r.status, 400, JSON.stringify(bad));
+  }
+  assert.equal(h.db.posts.length, 0);
+  h.db.postsLog = 'error';
+  const r = await h.call(REC);
+  assert.deepEqual([r.status, r.body], [500, { error: 'Request failed' }]);
 });
