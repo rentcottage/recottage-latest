@@ -208,6 +208,7 @@ const GUEST_EMAIL = 'guest.private@example.test';
 const GUEST_NAME = 'Private Guest';
 const HOST_EMAIL = 'host.private@example.test';
 const CUSTOMER_ID = 'cust-1111-4111-8111-111111111111';
+const TESTER_ID = '7e57e57e-0000-4000-8000-00000000abcd'; // a real-uuid account, for the TEST HATCH
 const PROP = '22222222-2222-4222-8222-222222222222';
 const PROP_PAP = '33333333-3333-4333-8333-333333333333';
 
@@ -216,6 +217,7 @@ function tables(): Record<string, Row[]> {
     profiles: [
       { id: CUSTOMER_ID, phone_verified: true },
       { id: 'cust-unverified', phone_verified: false },
+      { id: TESTER_ID, phone_verified: true },
     ],
     property_applications: [
       { id: PROP, title: 'Alpha Cottage', location: 'Batumi', price_per_night: 100, pricing_type: 'per_night', guest_pricing_tiers: null, accepted_payment_methods: 'both', booking_approval_mode: 'manual_24h', host_email: HOST_EMAIL, host_first_name: 'Nino' },
@@ -239,6 +241,7 @@ const USERS: Record<string, AuthUser> = {
   'tok-no-profile': { id: 'cust-missing', email: 'noprofile@example.test', emailConfirmed: true },
   'tok-unconfirmed': { id: CUSTOMER_ID, email: GUEST_EMAIL, emailConfirmed: false },
   'tok-no-email': { id: CUSTOMER_ID, email: null, emailConfirmed: true },
+  'tok-tester': { id: TESTER_ID, email: 'tester@example.test', emailConfirmed: true },
 };
 const SESSION = { Authorization: 'Bearer tok-guest' };
 
@@ -1220,4 +1223,36 @@ test('LIMITS an unrelated database error is still the generic 500, not mistaken 
   h.db.limitError = { message: 'deadlock detected near UNPAID_LIMITS_TABLE', code: '40P01' };
   const r = await createOrder(h, orderBody());
   assert.deepEqual([r.status, r.body], [500, { error: 'Could not create the booking. Please try again.' }]);
+});
+
+test('TEST HATCH closed by default: every booking sends p_test_hatch_skip_limits=false and logs nothing', async () => {
+  const h = harness();
+  LOGS.length = 0;
+  const r = await createOrder(h, orderBody());
+  assert.equal(r.status, 200);
+  assert.equal(h.db.rpcCalls[0].args.p_test_hatch_skip_limits, false);
+  assert.ok(!LOGS.some((l) => l.includes('TEST HATCH')));
+});
+
+test('TEST HATCH opens only for account ids in BOOKING_LIMITS_TEST_HATCH_ACCOUNTS, and every use is logged', async () => {
+  const TESTER = { Authorization: 'Bearer tok-tester' };
+  for (const method of ['pay_now', 'pay_at_property']) {
+    const prop = method === 'pay_at_property' ? { property_id: PROP_PAP, property_title: 'Beta House', total_price: 240 } : {};
+    const listed = harness({ BOOKING_LIMITS_TEST_HATCH_ACCOUNTS: ` 00000000-0000-4000-8000-000000000999 , ${TESTER_ID.toUpperCase()} ` });
+    LOGS.length = 0;
+    assert.equal((await createOrder(listed, orderBody({ payment_method: method, ...prop }), TESTER)).status, 200);
+    assert.equal(listed.db.rpcCalls[0].args.p_test_hatch_skip_limits, true, method);
+    assert.ok(LOGS.some((l) => l.includes('TEST HATCH used') && l.includes(TESTER_ID)), method);
+
+    const guest = harness({ BOOKING_LIMITS_TEST_HATCH_ACCOUNTS: TESTER_ID });
+    assert.equal((await createOrder(guest, orderBody({ payment_method: method, ...prop }))).status, 200);
+    assert.equal(guest.db.rpcCalls[0].args.p_test_hatch_skip_limits, false, `${method}: an unlisted account`);
+  }
+});
+
+test('TEST HATCH ignores body fields and junk in the secret', async () => {
+  const h = harness({ BOOKING_LIMITS_TEST_HATCH_ACCOUNTS: 'all, *, true, ' });
+  const r = await createOrder(h, orderBody({ test_hatch: true, p_test_hatch_skip_limits: true, role: 'admin' }));
+  assert.equal(r.status, 200);
+  assert.equal(h.db.rpcCalls[0].args.p_test_hatch_skip_limits, false);
 });

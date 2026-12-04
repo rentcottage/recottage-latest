@@ -4,7 +4,7 @@
 //   403 ACCOUNT_BLOCKED                     the account's email is blocklisted
 //   429 BOOKING_RATE_LIMITED  {retry_at}    too many bookings this hour (account or IP)
 //   429 BOOKING_PAUSED        {retry_at}    3 card payments abandoned within 24 h
-//   409 UNPAID_LIMIT          {limit}       already holding the max unpaid bookings
+//   409 UNPAID_LIMIT          {limit}       already holding the max unpaid bookings (3 SMS / 1 email)
 //
 // Every message says what happened, that nothing was charged, and what the
 // guest can do next — a guest must never see the bare code.
@@ -48,7 +48,11 @@ export function bookingLimitMessage(
     case 'BOOKING_PAUSED':
       return t(base + 'bookingPaused', { time: time(24) });
     case 'UNPAID_LIMIT':
-      return t(base + (data.limit === 1 ? 'unpaidLimitOne' : 'unpaidLimitTwo'));
+      // 1 = email-method account (card holds count, so card is no way out);
+      // more = SMS account (card payment is never blocked by this limit).
+      return data.limit === 1
+        ? t(base + 'unpaidLimitOne')
+        : t(base + 'unpaidLimitMany', { limit: typeof data.limit === 'number' ? data.limit : 3 });
     default:
       return null;
   }

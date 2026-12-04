@@ -576,6 +576,24 @@ async function clientIpHash(req: Request, pepper: string | undefined): Promise<s
   return [...mac].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// TEST HATCH — NOT A FEATURE. Lets the owner's own test accounts run real
+// test bookings (BOG test cards, repeated pay-at-property requests) without
+// tripping the abuse limits. Account ids come ONLY from the
+// BOOKING_LIMITS_TEST_HATCH_ACCOUNTS secret (comma-separated uuids), never
+// from a user-writable column such as profiles.role. Skips the rate,
+// abandoned and unpaid limits — never the admin blocklist. Every use is
+// logged here and recorded in public.booking_limit_test_hatch_uses.
+// Empty or unset secret = hatch closed for everyone.
+// ═══════════════════════════════════════════════════════════════════════════
+function testHatchSkipsLimits(customerId: string, secret: string | undefined): boolean {
+  if (!secret) return false;
+  const ids = secret.split(',').map((x) => x.trim().toLowerCase()).filter((x) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x));
+  const hit = ids.includes(customerId.toLowerCase());
+  if (hit) console.warn(`[create-order] TEST HATCH used: abuse limits skipped for test account ${customerId}`);
+  return hit;
+}
+
 /**
  * The single capture / release / refund implementation (used by internal-* and
  * by the paid-conflict path). Idempotent: an already refunded, released or
@@ -798,6 +816,7 @@ return async (req: Request) => {
     if (!customer_id) {
       return jsonErr('You must be signed in with a verified phone number to book.', 403);
     }
+    const testHatch = testHatchSkipsLimits(String(customer_id), Deno.env.get('BOOKING_LIMITS_TEST_HATCH_ACCOUNTS'));  // TEST HATCH
     {
       const { data: renter } = await supabase
         .from('profiles')
@@ -958,6 +977,7 @@ return async (req: Request) => {
           host_offer_discount_percent: appliedOffer?.discount_percent ?? null,
         },
         p_client_ip_hash: ipHash,
+        p_test_hatch_skip_limits: testHatch,  // TEST HATCH
       });
 
       if (isDatesConflict(dbError)) return datesUnavailable();
@@ -1017,6 +1037,7 @@ return async (req: Request) => {
         host_offer_discount_percent: appliedOffer?.discount_percent ?? null,
       },
       p_client_ip_hash: ipHash,
+      p_test_hatch_skip_limits: testHatch,  // TEST HATCH
     });
 
     if (isDatesConflict(dbError)) return datesUnavailable();

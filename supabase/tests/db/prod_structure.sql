@@ -246,7 +246,7 @@ create table if not exists public.profiles (
 );
 create table if not exists public.blocked_emails (
   id uuid primary key default gen_random_uuid(),
-  email text not null, blocked_reason text,
+  email text not null unique, blocked_reason text,
   blocked_at timestamptz not null default now(),
   source text not null default 'deleted_from_supabase',
   bounce_type text default 'permanent'

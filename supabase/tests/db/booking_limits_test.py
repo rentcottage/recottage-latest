@@ -77,9 +77,9 @@ def booking(cid, status='pending_host_approval', email=None, corporate=None, pay
     return f"('{body}')::jsonb"
 
 
-def create(cid, ip=None, **kw):
+def create(cid, ip=None, hatch=False, **kw):
     ip_sql = f"'{ip}'" if ip else 'null'
-    return run(f"select public.create_booking_checked({booking(cid, **kw)}, {ip_sql}) ->> 'id';", check=False)
+    return run(f"select public.create_booking_checked({booking(cid, **kw)}, {ip_sql}, {str(hatch).lower()}) ->> 'id';", check=False)
 
 
 def ok(p):
@@ -107,6 +107,42 @@ def secs_between(iso, interval_sql):
 
 
 # ── Scenarios ─────────────────────────────────────────────────────────────────
+
+SEED = {  # blocked_emails rows that exist BEFORE the migration, like production's 7
+    'ban1@example.test': ('Deleted by admin', 'deleted_from_supabase'),
+    'ban2@example.test': ('Blocked by admin', 'manual_block'),
+    'cleanup@example.test': ('unconfirmed', 'deleted_from_supabase'),
+    'bounce@example.test': ('Permanent bounce: {"statusCode":422}', 'application_submitted_host/abc'),
+}
+
+
+def seed_blocklist():
+    for e, (r, src) in SEED.items():
+        q(f"insert into public.blocked_emails (email, blocked_reason, source) values ('{e}', $${r}$$, '{src}')")
+
+
+def t_backfill():
+    print('blocked_emails kind backfill + trigger')
+    kinds = dict(l.split('|') for l in q("select email || '|' || kind from public.blocked_emails where email like '%@example.test' order by 1").splitlines())
+    check(kinds == {'ban1@example.test': 'admin_ban', 'ban2@example.test': 'admin_ban', 'cleanup@example.test': 'admin_cleanup', 'bounce@example.test': 'bounce'},
+          f'backfill: 2 admin bans, 1 cleanup, 1 bounce ({kinds})')
+    for e, want in (('ban1@example.test', 'ACCOUNT_BLOCKED'), ('ban2@example.test', 'ACCOUNT_BLOCKED')):
+        check(refused(create(acct(True), email=e), want), f'{e}: admin ban blocks booking')
+    for e in ('cleanup@example.test', 'bounce@example.test'):
+        check(ok(create(acct(True), email=e)), f'{e}: does NOT block booking')
+    up = "insert into public.blocked_emails (email, blocked_reason, source, bounce_type) values ('{e}', '{r}', '{s}', 'permanent') on conflict (email) do update set blocked_reason = excluded.blocked_reason, source = excluded.source, bounce_type = excluded.bounce_type, blocked_at = now()"
+    q(up.format(e='ban1@example.test', r='Permanent bounce (HTTP 422)', s='booking_confirmation/xyz'))
+    row = q("select kind || '|' || source || '|' || blocked_reason from public.blocked_emails where email = 'ban1@example.test'")
+    check(row == 'admin_ban|deleted_from_supabase|Deleted by admin', f'a bounce upsert never demotes an admin ban, nor rewrites its source/reason ({row})')
+    q(up.format(e='bounce@example.test', r='Blocked by admin', s='manual_block'))
+    check(q("select kind from public.blocked_emails where email = 'bounce@example.test'") == 'admin_ban', 'an admin block promotes a bounce row to admin_ban')
+    q(up.format(e='cleanup@example.test', r='spam', s='deleted_from_supabase'))
+    check(q("select kind from public.blocked_emails where email = 'cleanup@example.test'") == 'admin_ban', 'a new admin delete promotes a cleanup row to admin_ban')
+    q(up.format(e='fresh.bounce@example.test', r='Permanent bounce', s='host_broadcast/1'))
+    check(q("select kind from public.blocked_emails where email = 'fresh.bounce@example.test'") == 'bounce', 'a new bounce row is kind bounce')
+    p = run("insert into public.blocked_emails (email, kind) values ('bad.kind@example.test', 'whatever')", check=False)
+    check(p.returncode != 0, 'an unknown kind is rejected')
+
 
 def t_blocklist():
     print('blocklist (control 4)')
@@ -199,33 +235,69 @@ def t_abandoned():
 def t_unpaid():
     print('live unpaid bookings (control 2)')
     v = acct(True)
-    check(ok(create(v)), 'SMS-verified: 1st unpaid request allowed')
-    check(ok(create(v, status='pending_payment', method='pay_now')), 'SMS-verified: 2nd unpaid (a live card hold) allowed')
+    for i in range(3):
+        check(ok(create(v)), f'SMS-verified: unpaid request {i + 1} of 3 allowed')
     p = create(v)
-    check(refused(p, 'UNPAID_LIMIT') and detail(p).get('limit') == 2, 'SMS-verified: 3rd refused, limit 2')
+    check(refused(p, 'UNPAID_LIMIT') and detail(p).get('limit') == 3, 'SMS-verified: 4th refused, limit 3')
+    check(ok(create(v, status='pending_payment', method='pay_now')), 'SMS-verified at the limit can still start a card payment')
+    check(ok(create(v, status='pending_payment', method='pay_now')), "…and its own live card holds never count")
+
     pd = acct(True)
     for _ in range(3):
-        past(pd, 'confirmed', '1 day', payment_status='paid')  # paid future stays
-    check(ok(create(pd)) and ok(create(pd)) and refused(create(pd), 'UNPAID_LIMIT'), 'paid future bookings do not count toward the limit')
+        past(pd, 'confirmed', '1 day', payment_status='paid', stay_offset=5)  # paid stays soon
+    check(ok(create(pd)) and ok(create(pd)) and ok(create(pd)) and refused(create(pd), 'UNPAID_LIMIT'), 'paid future bookings do not count toward the limit')
+
+    far = acct(True)  # confirmed pay-at-property: counts only from 30 days before check-in
+    past(far, 'confirmed', '1 day', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=31)
+    past(far, 'confirmed', '1 day', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=90)
+    past(far, 'confirmed', '1 day', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=200)
+    check(ok(create(far)) and ok(create(far)) and ok(create(far)), 'confirmed stays more than 30 days out do not count')
+    near = acct(True)
+    for off in (30, 10):
+        past(near, 'confirmed', '1 day', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=off)
+    check(ok(create(near)) and refused(create(near), 'UNPAID_LIMIT'), 'confirmed stays within 30 days of check-in count (day 30 included)')
+    req = acct(True)  # a request awaiting the host counts however far out it is
+    for off in (100, 200, 300):
+        past(req, 'pending_host_approval', '1 hour', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=off)
+    check(refused(create(req), 'UNPAID_LIMIT'), 'requests awaiting the host count whatever their dates')
 
     u = acct(False)
     check(ok(create(u)), 'not SMS-verified: 1st unpaid allowed')
     p = create(u)
     check(refused(p, 'UNPAID_LIMIT') and detail(p).get('limit') == 1, 'not SMS-verified: 2nd refused, limit 1')
+    uc = acct(False)
+    check(ok(create(uc, status='pending_payment', method='pay_now')), 'not SMS-verified: a card hold is allowed')
+    check(refused(create(uc, status='pending_payment', method='pay_now'), 'UNPAID_LIMIT'), "not SMS-verified: its live card hold counts → a 2nd hold is refused")
     n = acct(None)
     check(ok(create(n)) and refused(create(n), 'UNPAID_LIMIT'), 'no profile row → treated as limit 1')
 
     w = acct(True)
     past(w, 'confirmed', '30 days', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=-5, nights=2)  # stay over
-    past(w, 'pending_payment', '25 minutes', payment_status='pending_payment')  # expired hold
     past(w, 'rejected', '2 days', method='pay_at_property', payment_status='cancelled')
-    check(ok(create(w)) and ok(create(w)), 'past stays, expired holds and rejected requests do not count')
+    past(w, 'cancelled', '2 days', method='pay_at_property', payment_status='cancelled', stay_offset=5)
+    check(ok(create(w)) and ok(create(w)) and ok(create(w)), 'past stays, rejected and cancelled requests do not count')
     x = acct(True)
     past(x, 'confirmed', '3 days', method='pay_at_property', payment_status='pending_on_arrival', stay_offset=-1, nights=3)
-    check(ok(create(x)) and refused(create(x), 'UNPAID_LIMIT'), 'a pay-at-property stay in progress counts until check-out')
+    check(ok(create(x)) and ok(create(x)) and refused(create(x), 'UNPAID_LIMIT'), 'a pay-at-property stay in progress counts until check-out')
     corp = str(uuid.uuid4())
     for i in range(4):
         check(ok(create(u, corporate=corp)), f'agency booking {i + 1} exempt from the unpaid limit')
+
+
+def t_hatch():
+    print('TEST HATCH')
+    h = acct(True)
+    ip = iphash()
+    for _ in range(3):
+        past(h, 'payment_failed', '1 hour', payment_status='payment_failed')
+    check(refused(create(h), 'BOOKING_PAUSED'), 'without the hatch the account is paused')
+    ids = [create(h, ip=ip, hatch=True) for _ in range(12)]
+    check(all(ok(p) for p in ids), 'with the hatch: 12 unpaid bookings in a row, paused, one IP → all allowed')
+    check(q(f"select count(*) from public.booking_limit_test_hatch_uses where customer_id = '{h}'") == '12', 'every hatch booking is recorded in booking_limit_test_hatch_uses')
+    check(q(f"select count(*) from public.booking_client_meta where ip_hash = '{ip}'") == '12', 'hatch bookings still record their IP hash')
+    check(refused(create(h, hatch=True, email='ban2@example.test'), 'ACCOUNT_BLOCKED'), 'the hatch does not bypass an admin ban')
+    check(q("select count(*) from public.booking_limit_test_hatch_uses b join public.bookings k on k.id = b.booking_id where k.customer_id <> b.customer_id") == '0', 'audit rows match the booking account')
+    check(refused(create(acct(True), ip=ip), 'BOOKING_RATE_LIMITED'), 'a normal account on that IP is still IP-limited by the hatch bookings')
 
 
 def t_order():
@@ -234,7 +306,9 @@ def t_order():
     p = run(f"select public.create_booking_checked({body});", check=False)
     check(refused(p, 'INVALID_BOOKING'), 'no customer_id → INVALID_BOOKING')
     a = acct(True)
-    check(ok(run(f"select public.create_booking_checked({booking(a)}) ->> 'id';", check=False)), 'one-argument call (old bog-payment) still works')
+    check(ok(run(f"select public.create_booking_checked({booking(a)}) ->> 'id';", check=False)), 'one-argument call still works')
+    check(ok(run(f"select public.create_booking_checked(p_booking => {booking(a)}) ->> 'id';", check=False)), 'named one-argument call (what PostgREST sends for the deployed bog-payment) still works')
+    check(ok(run(f"select public.create_booking_checked(p_booking => {booking(a)}, p_client_ip_hash => null) ->> 'id';", check=False)), 'named two-argument call works')
 
 
 def t_privileges():
@@ -242,9 +316,11 @@ def t_privileges():
     for role in ('anon', 'authenticated'):
         p = run(f"set role {role}; select count(*) from public.booking_client_meta;", check=False)
         check(p.returncode != 0 and 'permission denied' in p.stderr, f'{role} cannot read booking_client_meta')
-        p = run(f"set role {role}; select public.assert_booking_allowed(gen_random_uuid(), 'a@b.c', null, false);", check=False)
+        p = run(f"set role {role}; select count(*) from public.booking_limit_test_hatch_uses;", check=False)
+        check(p.returncode != 0 and 'permission denied' in p.stderr, f'{role} cannot read booking_limit_test_hatch_uses')
+        p = run(f"set role {role}; select public.assert_booking_allowed(gen_random_uuid(), 'a@b.c', null, false, true, 'pending');", check=False)
         check(p.returncode != 0 and 'permission denied' in p.stderr, f'{role} cannot execute assert_booking_allowed')
-        p = run(f"set role {role}; select public.create_booking_checked({booking(acct(True))}, null);", check=False)
+        p = run(f"set role {role}; select public.create_booking_checked({booking(acct(True))}, null, true);", check=False)
         check(p.returncode != 0 and 'permission denied' in p.stderr, f'{role} cannot execute create_booking_checked')
     p = run(f"set role service_role; select public.create_booking_checked({booking(acct(True))}, '{iphash()}') ->> 'id';", check=False)
     check(ok(p), 'service_role can create a booking with an IP hash')
@@ -256,9 +332,9 @@ def t_races():
     for _ in range(ct.REPEAT):
         a = acct(True)
         res = parallel([f"select public.create_booking_checked({booking(a)}) ->> 'id';" for _ in range(6)])
-        if sum(1 for r in res if r[0] == 0) != 2:
+        if sum(1 for r in res if r[0] == 0) != 3:
             bad += 1
-    check(bad == 0, f'6 parallel requests, SMS account → exactly 2 unpaid bookings, every run ({bad} bad)')
+    check(bad == 0, f'6 parallel requests, SMS account → exactly 3 unpaid bookings, every run ({bad} bad)')
     bad = 0
     for _ in range(ct.REPEAT):
         ip = iphash()
@@ -276,11 +352,16 @@ def t_rerun():
     except RuntimeError as e:
         check(False, f'migration re-run failed: {e}')
     check(q("select count(*) from pg_proc where proname = 'create_booking_checked'") == '1', 'exactly one create_booking_checked exists')
+    check(q("select count(*) from pg_proc where proname = 'assert_booking_allowed'") == '1', 'exactly one assert_booking_allowed exists')
+    check(q("select count(*) from pg_trigger where tgname = 'blocked_emails_kind'") == '1', 'exactly one blocked_emails_kind trigger')
 
 
 def main():
+    ct.MIGRATIONS = ct.MIGRATIONS[:1]  # build without the limits migration…
     ct.setup()
-    for t in (t_blocklist, t_account_rate, t_ip_rate, t_abandoned, t_unpaid, t_order, t_privileges, t_races, t_rerun):
+    seed_blocklist()                    # …seed blocklist rows like production's…
+    ct.run_file(LIMITS)                 # …then apply it, so the backfill is tested
+    for t in (t_backfill, t_blocklist, t_account_rate, t_ip_rate, t_abandoned, t_unpaid, t_hatch, t_order, t_privileges, t_races, t_rerun):
         try:
             t()
         except Exception as e:  # noqa: BLE001

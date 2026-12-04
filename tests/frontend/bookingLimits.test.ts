@@ -31,7 +31,7 @@ test('every limit code has a full sentence in en, ka and ru — no code, no plac
   for (const lang of ['en', 'ka', 'ru'] as const) {
     const t = translator(lang);
     for (const code of CODES) {
-      for (const data of [{ retry_at: RETRY, limit: 1 }, { retry_at: RETRY, limit: 2 }]) {
+      for (const data of [{ retry_at: RETRY, limit: 1 }, { retry_at: RETRY, limit: 3 }, { retry_at: RETRY }]) {
         const m = bookingLimitMessage(code, data, t, lang);
         assert.ok(m && m.length > 60, `${lang} ${code}`);
         assert.ok(!/[A-Z]{4,}_[A-Z_]+/.test(m!), `${lang} ${code}: shows a code`);
@@ -59,10 +59,13 @@ test('a missing or broken retry_at still gives a sentence with a time in it', ()
   }
 });
 
-test('the unpaid limit message matches the limit: one booking vs two', () => {
+test('the unpaid limit message matches the limit: one booking vs several', () => {
   const t = translator('en');
   assert.match(bookingLimitMessage('UNPAID_LIMIT', { limit: 1 }, t, 'en')!, /an upcoming booking that isn't paid/);
-  assert.match(bookingLimitMessage('UNPAID_LIMIT', { limit: 2 }, t, 'en')!, /2 upcoming bookings/);
+  const many = bookingLimitMessage('UNPAID_LIMIT', { limit: 3 }, t, 'en')!;
+  assert.match(many, /3 upcoming bookings/);
+  assert.match(many, /paying online by card/, 'an SMS account is told card payment still works');
+  assert.doesNotMatch(bookingLimitMessage('UNPAID_LIMIT', { limit: 1 }, t, 'en')!, /paying online by card/, 'the limit-1 account is not');
 });
 
 test('other errors are not limits', () => {
