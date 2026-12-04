@@ -148,7 +148,7 @@ URL. n8n publishes the resulting public URL and later calls cleanup.
 URL, for one object path the edge function chose, valid two hours, refused if an
 object already exists (no upsert).
 
-### `n8n-data` v8 — six actions (`ig-image-upload-url` added 2026-12-03)
+### `n8n-data` v9 — seven actions (`record-post` added 2026-12-04)
 
 | Action | Added | What it does |
 |---|---|---|
@@ -158,8 +158,19 @@ object already exists (no upsert).
 | `ig-image-upload-url` | **2026-12-03** | `{listing_id}` → single-use signed upload URL for `social-videos/ig-crops/<date>-<random>.jpg` (path chosen by the function, same code as `reel-upload-url`): the Instagram copy of a photo outside 4:5–1.91:1, centre-cropped by rentcottage-reels → `{path, upload_url, public_url, expires_in, generated_at}`. Bucket `social-videos` allows `image/jpeg` since then (migration `20261203140000`). |
 | `reel-cleanup` | **2026-09-20**, widened 2026-12-03 | deletes reels (`reels/*.mp4`) older than 3 days and Instagram images (`ig-crops/*.jpg`) older than 2 → `{deleted, scanned, generated_at}` |
 | `available-weekend` | **2026-09-21** | cottages still free for the coming weekend — see §1d |
+| `record-post` | **2026-12-04** | `{slot, listing_id, platform, media_id, posted_at, run_url?}` → one row in `ops.social_posts` via `public.social_record_post()` (service_role only; idempotent per platform + media id) → `{recorded, id}`. Called by the rentcottage-reels platform jobs after each **live** publish. |
 
 `listings-for-social` also gained, across this cycle:
+
+- **`order: 'least_recently_posted'`** with `posted_slots` and `as_of`
+  (2026-12-04, deployed 16:41:44 UTC, handler.ts `3bfda916…`). It orders by the
+  UTC day each listing was last posted by those slots before `as_of` (from
+  `public.social_last_posted()`, service_role only). Never-posted listings come
+  first, and the daily `rotationScore` breaks ties. The response adds
+  `ordering`, `history`, `as_of`, `warning?` and per-listing `last_posted_at`.
+  If the log is empty or unreadable it falls back to the plain rotation, with a
+  `warning`, and never an error. Without `order` the response is byte-identical
+  to before.
 
 - **`min_photos`** (2026-09-20) — filters on the **de-duplicated** union of
   `cover_photo_url` and `photo_urls`; the cover is usually also the first photo.
@@ -293,7 +304,23 @@ staleness limit** ("too late to post"). In practice pg_cron gets there first
 and GitHub's cron arrives hours late and is discarded.
 
 - Dispatch log: `select * from ops.social_dispatch_status;` (`accepted` =
-  GitHub answered 204). The token is a fine-grained PAT stored in Vault as
+  GitHub answered 204). Since 2026-12-04 (migration `20261204170000`) the view
+  no longer shows the raw inputs, whose `"mode":"dry-run"` the workflow ignores
+  for scheduled runs. `asked_for` says "as scheduled (SOCIAL_LIVE decides live
+  or dry-run)". `posted` lists the platforms the posts log recorded for that
+  slot within 3 h, or `not yet` / `nothing logged`. The raw table
+  `ops.social_dispatch_log.inputs` still holds what GitHub was sent.
+- **Posts log `ops.social_posts`** (2026-12-04): one row per published post per
+  platform (slot, listing_id, platform, media_id, posted_at, run_url, source).
+  It was backfilled with the 14 live posts of 30 Nov–4 Dec from the run logs
+  (`source='backfill'`; the 30 Nov–2 Dec Instagram media ids were never logged,
+  so those days have a Facebook row only). It is the rotation's memory:
+  - reels order by reel history, and morning+evening by their shared history,
+    least recently posted first (rentcottage-reels `7cbcc29`);
+  - the weekend post is recorded but still chooses by availability;
+  - simulated over 210 reel slots (735 days, real catalogue): every one of the
+    83 reel-eligible cottages is used 2–3 times, and none repeats within 83
+    reels. Before: 78 of 83 used, 0–8 times, 13 repeats within 4 reels. The token is a fine-grained PAT stored in Vault as
   `github_actions_dispatch_token`. It is scoped to rentcottage-reels with
   Actions read/write and **expires 2027-12-02**, read from GitHub's expiry
   header on 2026-12-04.
