@@ -1039,6 +1039,58 @@ index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
 - **Next: frontend** (country picker, `set-international`, eligibility,
   card-only messaging, host badge, `BookingCard` tel link) on a Vercel preview.
 
+## 1k. Only SMS-verified numbers are unique — applied 2026-12-04 17:19:36 UTC
+
+Owner decision 2026-12-04: "Uniqueness applies only to SMS-verified numbers.
+Unverified and email-method numbers reserve nothing." Migration
+`20261204210000_phone_unique_sms_verified.sql`:
+
+- `enforce_unique_contact()` checks the phone only when the row ends up
+  `phone_verified` (and the number changed or it just became verified), and
+  only against other verified rows. Email check unchanged.
+- Trigger `profiles_unique_contact` now `BEFORE INSERT OR UPDATE OF phone,
+  email, phone_verified` (before: `phone, email`), so a flag-only update that
+  verifies a number is checked.
+- `phone_in_use()` (sign-up availability, phone-otp before stamping,
+  set-international) is true only for another account's SMS-verified number.
+- **Grandfathered:** 3 numbers were already SMS-verified on two accounts each
+  (the §1g "4 numbers on 8 accounts" minus one unverified pair). Left
+  verified; the migration raises a NOTICE counting them. Which account keeps
+  each number is the owner's call (§2 item 23). Pairs by masked key:
+  `…529` fcc83551 / aeb8e545 (both 2026-07-07, 0 bookings, same day — looks
+  like one person twice); `…395` b3f6fba1 (10 bookings, last 2026-07-30) /
+  dbbdd34a (1 booking, 2026-04-24); `…192` 734fdad5 (host, 1 listing) /
+  f3d986af (2026-08-15, 0 bookings).
+- Tests `supabase/tests/db/phone_unique_sms_test.py` (21 checks, 5 mutants
+  caught). Live post-check: trigger def as above, `phone_in_use` verified-only,
+  43 verified profiles unchanged, anon has no execute.
+
+## 1l. Phase 3 frontend — on preview branch `phase3-intl-phone` (not live)
+
+Country picker (`src/components/ui/PhoneInput.tsx`; Georgia first, 245
+countries from a static table tested against libphonenumber-js 1.13.18; the
+library loads lazily, 253 KB chunk, only to check a non-Georgian number) on
+register, the signup modal, `PhoneVerifyModal` and `/profile`, and on
+`ExperienceBookingForm` (it writes its own `customer_phone`; now validated,
+stored `+995 …` or E.164). `BookingCalendar` also writes its own phone but is
+imported nowhere (dead code), left alone.
+
+- Georgian → SMS as before. Other countries → no SMS: sign-up stores the
+  E.164 number unverified; `ensurePhoneVerification()` calls
+  `set-international` once the email is confirmed (first sign-in). Signed-in
+  users (modal, profile save) call it directly.
+- The browser runs the server's own `classifyInternational()` (imported from
+  `supabase/functions/phone-otp/international.ts`) and a `bookingIdentity()`
+  tested case-for-case against bog-payment's.
+- Eligibility: email-method → eligible, card only. The widget hides pay at
+  property and says why; on a pay-at-property-only listing it explains and
+  offers contact instead of Book. `EMAIL_METHOD_CARD_ONLY` handled.
+  `ProfileCompletionGate` accepts email-method numbers.
+- Not done here: host badge, `BookingCard` tel link (§1j list).
+- become-host and corporate forms: unchanged, and **nothing stops a
+  non-Georgian** — no phone validation client- or server-side; only admin
+  approval gates them.
+
 ---
 
 ## 2. Open follow-ups
@@ -1192,9 +1244,9 @@ index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
     the host must reach a guest arriving tomorrow). The host still gets the
     guest's details as today. One rule, tested both ways; booking-handler
     deploy with hash check.
-26. **Phase 3 (foreign guests) in progress.** Migration A (`phone_key`)
-    applied 2026-12-04 (§1i); next Migration B (`verification_method`),
-    phone-otp, bog-payment, booking-handler, frontend. Control 1: email-method guests pay by
+26. **Phase 3 (foreign guests) in progress.** Migrations A/B, phone-otp,
+    bog-payment, booking-handler and SMS-only uniqueness (§1k) are live;
+    frontend on preview branch `phase3-intl-phone` (§1l) awaiting owner test. Control 1: email-method guests pay by
     card only. The two pay-at-property-only listings are Twin Villa in
     Sager (`89ab859e`) and კოტეჯი ჟა ღე (`9da5f832`), both 0 bookings.
 27. ~~Future admin "cleanup" deletions become bans~~ — **resolved
