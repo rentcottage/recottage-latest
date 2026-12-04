@@ -978,6 +978,15 @@ index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
   send/verify with a bad number → 400 as before. Backup of the previous
   build (= `c141dc2`) was taken before deploying. Not yet exercised with a
   real session — that happens on the frontend preview.
+- **bog-payment deployed 10:23:12 UTC** (`dbc32b0` + `ee6f976`; handler.ts
+  `158700c8…`, index.ts and the 4 `_shared` files match; `verify_jwt` false
+  kept; previous build = `5bea90e`, backed up). `bookingIdentity()`: `sms`
+  whenever `phone_verified` (wins over any method value), `email` only for
+  `verification_method = 'email'` on a stored `+` non-+995 number, else
+  `PHONE_NOT_VERIFIED`. **Control 1:** email-method + anything but `pay_now`
+  → 403 `EMAIL_METHOD_CARD_ONLY`, before the property's own rule; TEST HATCH
+  and agencies do not lift it; the trigger backstop maps to the same 403.
+  Smoke test: create-order without a session → 401.
 
 ---
 
