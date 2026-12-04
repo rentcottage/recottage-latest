@@ -416,6 +416,13 @@ const MEDIA_ID_RE = /^[0-9_]{1,64}$/;
 const RUN_URL_RE = /^https:\/\/github\.com\/rentcottage\/rentcottage-reels\/actions\/runs\/\d+(\/attempts\/\d+)?$/;
 /** How far `as_of` may be from now: a slot only ever looks back to its own time today. */
 const AS_OF_WINDOW_MS = 8 * 86_400_000;
+/** Ceiling on avoid_recent_days. */
+export const MAX_AVOID_RECENT_DAYS = 30;
+export const PHOTO_SIZES_GET_RPC = 'social_photo_sizes_get';
+export const PHOTO_SIZES_PUT_RPC = 'social_photo_sizes_put';
+/** Only our own, never-rewritten photo objects are cached (migration 20261204190000). */
+export const CACHEABLE_PHOTO_RE = /^https:\/\/fkjkyzpunatzkovqxyzp\.supabase\.co\/storage\/v1\/object\/public\/property-photos\/[^?#]+$/;
+const MAX_PHOTO_SIZES = 200;
 
 /**
  * Least recently posted first. A listing's recency is the UTC DAY it was last
@@ -762,6 +769,7 @@ const listingsForSocial: Action = async (body, { db, now }) => {
   if (order !== 'rotation' && order !== 'least_recently_posted') throw new HttpError(400, 'Invalid order');
   let postedSlots: string[] = [];
   let asOf = now();
+  let avoidRecentDays = 0;
   if (order === 'least_recently_posted') {
     if (!Array.isArray(body.posted_slots) || body.posted_slots.length < 1 || body.posted_slots.length > POST_SLOTS.length
         || !body.posted_slots.every((s: unknown) => typeof s === 'string' && (POST_SLOTS as readonly string[]).includes(s))) {
@@ -773,8 +781,13 @@ const listingsForSocial: Action = async (body, { db, now }) => {
       if (!Number.isFinite(t) || Math.abs(t - now().getTime()) > AS_OF_WINDOW_MS) throw new HttpError(400, 'Invalid as_of');
       asOf = new Date(t);
     }
-  } else if (body.posted_slots !== undefined || body.as_of !== undefined) {
-    throw new HttpError(400, 'posted_slots and as_of need order least_recently_posted');
+    if (body.avoid_recent_days !== undefined) {
+      const d = body.avoid_recent_days;
+      if (typeof d !== 'number' || !Number.isInteger(d) || d < 1 || d > MAX_AVOID_RECENT_DAYS) throw new HttpError(400, 'Invalid avoid_recent_days');
+      avoidRecentDays = d;
+    }
+  } else if (body.posted_slots !== undefined || body.as_of !== undefined || body.avoid_recent_days !== undefined) {
+    throw new HttpError(400, 'posted_slots, as_of and avoid_recent_days need order least_recently_posted');
   }
 
   const candidates = await candidateListings(db, {
@@ -796,23 +809,37 @@ const listingsForSocial: Action = async (body, { db, now }) => {
 
   // The log must never stop a post: unreachable or empty → today's rotation,
   // with a warning the caller surfaces.
+  // Per-type history, and (with avoid_recent_days) any slot's posts in the
+  // last N days before as_of, which are left out altogether.
   let lastPosted = new Map<string, string>();
+  let recent = new Set<string>();
   let warning: string | null = null;
   try {
     if (typeof db.rpc !== 'function') throw new Error('no rpc');
-    const { data, error } = await db.rpc(LAST_POSTED_RPC, { p_slots: postedSlots, p_before: asOf.toISOString() });
-    if (error || !Array.isArray(data)) throw new Error('rpc failed');
-    for (const r of data as Row[]) {
-      if (typeof r.listing_id === 'string' && typeof r.last_posted_at === 'string') lastPosted.set(r.listing_id, r.last_posted_at);
-    }
+    const rpc = db.rpc.bind(db);
+    const read = async (slots: string[]) => {
+      const { data, error } = await rpc(LAST_POSTED_RPC, { p_slots: slots, p_before: asOf.toISOString() });
+      if (error || !Array.isArray(data)) throw new Error('rpc failed');
+      const m = new Map<string, string>();
+      for (const r of data as Row[]) {
+        if (typeof r.listing_id === 'string' && typeof r.last_posted_at === 'string') m.set(r.listing_id, r.last_posted_at);
+      }
+      return m;
+    };
+    const [own, any] = await Promise.all([read(postedSlots), avoidRecentDays ? read([...POST_SLOTS]) : Promise.resolve(new Map<string, string>())]);
+    const since = asOf.getTime() - avoidRecentDays * 86_400_000;
+    lastPosted = own;
+    recent = new Set([...any].filter(([, t]) => Date.parse(t) >= since).map(([id]) => id));
     if (lastPosted.size === 0) warning = `the posts log has no ${postedSlots.join('/')} posts before ${asOf.toISOString()}; daily rotation used`;
   } catch {
     lastPosted = new Map();
+    recent = new Set();
     warning = 'the posts log could not be read; daily rotation used';
   }
+  const pool = (candidates as { id: string }[]).filter((r) => !recent.has(r.id));
   const ordered = lastPosted.size > 0
-    ? orderLeastRecentlyPosted(candidates as { id: string }[], lastPosted, seed)
-    : pickRotating(candidates as { id: string }[], candidates.length, seed);
+    ? orderLeastRecentlyPosted(pool, lastPosted, seed)
+    : pickRotating(pool, pool.length, seed);
   const picked = ordered.slice(0, count) as Row[];
   const listings = picked.map((row) => ({
     ...publicListing(row),
@@ -826,11 +853,51 @@ const listingsForSocial: Action = async (body, { db, now }) => {
     posted_slots: postedSlots,
     as_of: asOf.toISOString(),
     history: lastPosted.size,
+    ...(avoidRecentDays ? { avoid_recent_days: avoidRecentDays, recently_posted: recent.size } : {}),
     ...(warning ? { warning } : {}),
-    available: candidates.length,
+    available: pool.length,
     returned: listings.length,
     listings,
   };
+};
+
+/** b4) Cached photo sizes for up to 200 property-photos URLs (others are ignored). */
+const photoSizes: Action = async (body, { db }) => {
+  if (!Array.isArray(body.urls) || body.urls.length > MAX_PHOTO_SIZES || !body.urls.every((u: unknown) => typeof u === 'string' && u.length <= 1000)) {
+    throw new HttpError(400, 'Invalid urls');
+  }
+  const urls = [...new Set(body.urls as string[])].filter((u) => CACHEABLE_PHOTO_RE.test(u));
+  if (urls.length === 0) return { sizes: [], returned: 0 };
+  if (typeof db.rpc !== 'function') throw new HttpError(500, 'Request failed');
+  const { data, error } = await db.rpc(PHOTO_SIZES_GET_RPC, { p_urls: urls });
+  if (error || !Array.isArray(data)) throw new HttpError(500, 'Request failed');
+  const sizes = (data as Row[]).map((r) => (r.unreadable
+    ? { url: r.url, unreadable: r.unreadable }
+    : { url: r.url, width: r.width, height: r.height, format: r.format }));
+  return { sizes, returned: sizes.length };
+};
+
+/** b5) Store measured photo sizes. First measurement of a URL wins. */
+const recordPhotoSizes: Action = async (body, { db }) => {
+  if (!Array.isArray(body.sizes) || body.sizes.length < 1 || body.sizes.length > MAX_PHOTO_SIZES) throw new HttpError(400, 'Invalid sizes');
+  const rows: Row[] = [];
+  for (const e of body.sizes as unknown[]) {
+    const r = (e && typeof e === 'object' && !Array.isArray(e)) ? e as Row : null;
+    if (!r || typeof r.url !== 'string' || r.url.length > 1000 || !CACHEABLE_PHOTO_RE.test(r.url)) throw new HttpError(400, 'Invalid sizes');
+    const dim = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 100_000;
+    if (r.unreadable !== undefined) {
+      if (r.unreadable !== 'empty file' && r.unreadable !== 'not a readable image') throw new HttpError(400, 'Invalid sizes');
+      if (r.width !== undefined || r.height !== undefined || r.format !== undefined) throw new HttpError(400, 'Invalid sizes');
+      rows.push({ url: r.url, unreadable: r.unreadable });
+    } else {
+      if (!dim(r.width) || !dim(r.height) || !['jpeg', 'png', 'webp'].includes(r.format as string)) throw new HttpError(400, 'Invalid sizes');
+      rows.push({ url: r.url, width: r.width, height: r.height, format: r.format });
+    }
+  }
+  if (typeof db.rpc !== 'function') throw new HttpError(500, 'Request failed');
+  const { data, error } = await db.rpc(PHOTO_SIZES_PUT_RPC, { p_rows: rows });
+  if (error) throw new HttpError(500, 'Request failed');
+  return { recorded: typeof data === 'number' ? data : 0, returned: rows.length };
 };
 
 /**
@@ -1025,6 +1092,8 @@ export const ACTIONS: Record<string, Action> = {
   'weekly-report': weeklyReport,
   'listings-for-social': listingsForSocial,
   'record-post': recordPost,
+  'photo-sizes': photoSizes,
+  'record-photo-sizes': recordPhotoSizes,
   'available-weekend': availableWeekend,
   'reel-upload-url': reelUploadUrl,
   'ig-image-upload-url': igImageUploadUrl,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for supabase/migrations/20261204170000_social_posts_log.sql.
+"""Tests for supabase/migrations/20261204170000_social_posts_log.sql and
+20261204190000_social_photo_sizes.sql.
 
 LOCAL, disposable PostgreSQL 17 only:
 
@@ -19,6 +20,7 @@ ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 PSQL = os.environ.get('PSQL', 'psql')
 DB = 'rc_social_posts_test'
 MIGRATION = os.environ.get('RC_SOCIAL_POSTS_MIGRATION') or os.path.join(ROOT, 'supabase', 'migrations', '20261204170000_social_posts_log.sql')
+PHOTO_MIGRATION = os.path.join(ROOT, 'supabase', 'migrations', '20261204190000_social_photo_sizes.sql')
 FAILED = []
 PM = '9654b65a-36c1-48f0-9327-0ef68fcf9735'
 OTHER = '3db00862-b343-4e5b-90b5-9fb12bdd6de9'
@@ -104,9 +106,34 @@ def main():
     ], 'dispatch status says what was asked in words and what was posted:\n      ' + '\n      '.join(rows))
     check('inputs' not in q("select string_agg(column_name, ',') from information_schema.columns where table_schema = 'ops' and table_name = 'social_dispatch_status'"), 'the raw "mode": "dry-run" inputs are no longer shown')
 
+    photo_checks()
     subprocess.run(base + [f'drop database if exists {DB}'], capture_output=True)
     print('ALL PASS' if not FAILED else f'{len(FAILED)} FAILURE(S)')
     sys.exit(1 if FAILED else 0)
+
+
+def photo_checks():
+    for i in (1, 2):
+        p = subprocess.run([PSQL, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', DB, '-f', PHOTO_MIGRATION], capture_output=True, text=True)
+        check(p.returncode == 0, f'photo sizes migration applies (run {i}) {p.stderr.strip()[-200:]}')
+    U = 'https://fkjkyzpunatzkovqxyzp.supabase.co/storage/v1/object/public/property-photos/a/'
+    put = "select public.social_photo_sizes_put('{j}'::jsonb)"
+    rows = f'[{{"url":"{U}1.jpeg","width":1600,"height":1200,"format":"jpeg"}},{{"url":"{U}2.jpeg","unreadable":"empty file"}}]'
+    check(q(put.format(j=rows), 'service_role') == '2', 'two sizes stored')
+    check(q(put.format(j=f'[{{"url":"{U}1.jpeg","width":9,"height":9,"format":"png"}}]'), 'service_role') == '0', 'first measurement wins')
+    got = q(f"select string_agg(url || '=' || coalesce(width || 'x' || height, unreadable), ',' order by url) from public.social_photo_sizes_get(array['{U}1.jpeg','{U}2.jpeg','{U}3.jpeg'])", 'service_role')
+    check(got == f'{U}1.jpeg=1600x1200,{U}2.jpeg=empty file', f'read back: {got}')
+    for bad, label in [
+        (f'[{{"url":"https://evil.test/1.jpeg","width":1,"height":1,"format":"jpeg"}}]', 'a foreign URL'),
+        (f'[{{"url":"{U}5.jpeg","unreadable":"HTTP 503"}}]', 'a transient failure'),
+        (f'[{{"url":"{U}6.jpeg","width":0,"height":1,"format":"jpeg"}}]', 'a zero size'),
+        (f'[{{"url":"{U}7.jpeg","width":5,"height":5,"format":"jpeg","unreadable":"empty file"}}]', 'size and unreadable together'),
+        ('{"url":"x"}', 'not an array'),
+    ]:
+        check(run(put.format(j=bad), 'service_role').returncode != 0, f'refused: {label}')
+    for role in ('anon', 'authenticated'):
+        check(run(put.format(j=rows), role).returncode != 0, f'{role} cannot write sizes')
+        check(run(f"select * from public.social_photo_sizes_get(array['{U}1.jpeg'])", role).returncode != 0, f'{role} cannot read sizes')
 
 
 if __name__ == '__main__':

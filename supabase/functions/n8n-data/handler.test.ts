@@ -58,6 +58,8 @@ import {
   type UnavailableRange,
   LAST_POSTED_RPC,
   RECORD_POST_RPC,
+  PHOTO_SIZES_GET_RPC,
+  PHOTO_SIZES_PUT_RPC,
   orderLeastRecentlyPosted,
 } from './handler.ts';
 import { FAILURES_TABLE, MAX_FAILURES, clientKey } from '../_shared/adminAuth.ts';
@@ -127,6 +129,7 @@ class FakeDb {
    */
   /** The posts log (ops.social_posts) as the two SQL functions see it. */
   posts: Row[] = [];
+  photoSizes: Row[] = [];
   postsLog: 'ok' | 'error' | 'throw' = 'ok';
   rpc(fn: string, args: Row) {
     this.rpcCalls.push({ fn, args });
@@ -140,6 +143,16 @@ class FakeDb {
         if (!last.has(p.listing_id) || Date.parse(p.posted_at) > Date.parse(last.get(p.listing_id)!)) last.set(p.listing_id, p.posted_at);
       }
       return Promise.resolve({ data: [...last].map(([listing_id, last_posted_at]) => ({ listing_id, last_posted_at, posts: 1 })), error: null });
+    }
+    if (fn === PHOTO_SIZES_GET_RPC) {
+      if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'boom' } });
+      return Promise.resolve({ data: this.photoSizes.filter((r) => (args.p_urls as string[]).includes(r.url as string)), error: null });
+    }
+    if (fn === PHOTO_SIZES_PUT_RPC) {
+      if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'boom' } });
+      let n = 0;
+      for (const r of args.p_rows as Row[]) if (!this.photoSizes.some((x) => x.url === r.url)) { this.photoSizes.push(r); n++; }
+      return Promise.resolve({ data: n, error: null });
     }
     if (fn === RECORD_POST_RPC) {
       if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'insert failed host=10.0.0.9' } });
@@ -412,9 +425,9 @@ test('ROUTING GET → 405, unknown action → 400, bad JSON → 400', async () =
   assert.equal(h.db.calls.length, 0, 'no action ran');
 });
 
-test('ROUTING the whitelist holds exactly the seven actions', () => {
+test('ROUTING the whitelist holds exactly the nine actions', () => {
   assert.deepEqual(Object.keys(ACTIONS).sort(), [
-    'available-weekend', 'ig-image-upload-url', 'listings-for-social', 'record-post', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
+    'available-weekend', 'ig-image-upload-url', 'listings-for-social', 'photo-sizes', 'record-photo-sizes', 'record-post', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
   ]);
 });
 
@@ -1996,4 +2009,87 @@ test('record-post validates every field; a database error is a generic 500', asy
   h.db.postsLog = 'error';
   const r = await h.call(REC);
   assert.deepEqual([r.status, r.body], [500, { error: 'Request failed' }]);
+});
+
+// ── avoid_recent_days (any slot, last N days) ────────────────────────────────
+
+test('LRP avoid_recent_days: anything posted in ANY slot in the last N days is left out; older posts only reorder', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = ids(await h.call({ action: 'listings-for-social', count: 10 }));
+  h.db.posts.push(
+    { slot: 'morning', listing_id: plain[0], platform: 'facebook', media_id: '1', posted_at: daysAgo(1) },     // photo, yesterday
+    { slot: 'weekend', listing_id: plain[1], platform: 'facebook', media_id: '2', posted_at: daysAgo(6, 23) }, // weekend, 6d23h ago
+    { slot: 'reel', listing_id: plain[2], platform: 'facebook', media_id: '3', posted_at: daysAgo(7, 1) },     // reel, 7d1h ago: outside
+    { slot: 'reel', listing_id: plain[3], platform: 'facebook', media_id: '4', posted_at: daysAgo(20) },
+  );
+  const r = await h.call({ ...LRP, avoid_recent_days: 7 });
+  const got = ids(r);
+  assert.equal(r.status, 200);
+  assert.ok(!got.includes(plain[0]) && !got.includes(plain[1]), 'the morning and weekend cottages of this week are out of the reel');
+  assert.deepEqual(got.slice(-2), [plain[3], plain[2]], 'reels: 20 days ago, then 7d1h ago, last');
+  assert.deepEqual([r.body.avoid_recent_days, r.body.recently_posted, r.body.available, r.body.returned], [7, 2, 8, 8]);
+  const calls = h.db.rpcCalls.filter((c) => c.fn === LAST_POSTED_RPC).slice(-2).map((c) => c.args.p_slots);
+  assert.deepEqual(calls, [['reel'], ['morning', 'evening', 'weekend', 'reel']]);
+});
+
+test('LRP avoid_recent_days is measured back from as_of, and needs the LRP order', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = ids(await h.call({ action: 'listings-for-social', count: 10 }));
+  h.db.posts.push({ slot: 'evening', listing_id: plain[0], platform: 'facebook', media_id: '9', posted_at: daysAgo(0, 1) });
+  assert.ok(ids(await h.call({ ...LRP, avoid_recent_days: 7, as_of: daysAgo(0, 2) })).includes(plain[0]), 'posted after as_of: unseen');
+  assert.ok(!ids(await h.call({ ...LRP, avoid_recent_days: 7 })).includes(plain[0]));
+  for (const bad of [0, 31, 1.5, '7']) assert.equal((await h.call({ ...LRP, avoid_recent_days: bad })).status, 400, String(bad));
+  assert.equal((await h.call({ action: 'listings-for-social', avoid_recent_days: 7 })).status, 400);
+});
+
+test('LRP avoid_recent_days with the log down: today\'s rotation, nothing excluded, a warning', async () => {
+  const h = harness();
+  h.db.listings = listingRows(10);
+  const plain = ids(await h.call({ action: 'listings-for-social', count: 10 }));
+  h.db.postsLog = 'error';
+  const r = await h.call({ ...LRP, avoid_recent_days: 7 });
+  assert.deepEqual(ids(r), plain);
+  assert.match(String(r.body.warning), /could not be read/);
+  assert.equal(r.body.recently_posted, 0);
+});
+
+// ── photo-sizes / record-photo-sizes ─────────────────────────────────────────
+
+const PHOTO = (n: number) => `https://fkjkyzpunatzkovqxyzp.supabase.co/storage/v1/object/public/property-photos/a/${n}.jpeg`;
+
+test('photo sizes: record, read back, first measurement wins; only our property-photos URLs', async () => {
+  const h = harness();
+  const put = await h.call({ action: 'record-photo-sizes', sizes: [
+    { url: PHOTO(1), width: 1600, height: 1200, format: 'jpeg' },
+    { url: PHOTO(2), unreadable: 'not a readable image' },
+  ] });
+  assert.deepEqual([put.status, put.body.recorded], [200, 2]);
+  const again = await h.call({ action: 'record-photo-sizes', sizes: [{ url: PHOTO(1), width: 10, height: 10, format: 'png' }] });
+  assert.equal(again.body.recorded, 0);
+  const get = await h.call({ action: 'photo-sizes', urls: [PHOTO(1), PHOTO(2), PHOTO(3), 'https://storage.readdy-site.link/x.jpg'] });
+  assert.deepEqual(get.body.sizes, [
+    { url: PHOTO(1), width: 1600, height: 1200, format: 'jpeg' },
+    { url: PHOTO(2), unreadable: 'not a readable image' },
+  ]);
+  assert.deepEqual(h.db.rpcCalls.at(-1)!.args.p_urls, [PHOTO(1), PHOTO(2), PHOTO(3)], 'the third-party URL never reaches the database');
+});
+
+test('photo sizes: validation; transient failures are never cacheable; db errors are a generic 500', async () => {
+  const h = harness();
+  for (const bad of [
+    [], 'x', [{ url: 'https://evil.test/a.jpg', width: 1, height: 1, format: 'jpeg' }],
+    [{ url: PHOTO(1), width: 0, height: 1, format: 'jpeg' }], [{ url: PHOTO(1), width: 1, height: 1, format: 'gif' }],
+    [{ url: PHOTO(1), unreadable: 'HTTP 503' }], [{ url: PHOTO(1), unreadable: 'could not fetch (timed out)' }],
+    [{ url: PHOTO(1), unreadable: 'empty file', width: 5 }], [{ url: PHOTO(1) + '?x=1', width: 1, height: 1, format: 'jpeg' }],
+    Array.from({ length: 201 }, (_, i) => ({ url: PHOTO(i), width: 1, height: 1, format: 'jpeg' })),
+  ]) {
+    assert.equal((await h.call({ action: 'record-photo-sizes', sizes: bad })).status, 400, JSON.stringify(bad).slice(0, 80));
+  }
+  assert.equal(h.db.photoSizes.length, 0);
+  assert.equal((await h.call({ action: 'photo-sizes', urls: 'x' })).status, 400);
+  assert.equal((await h.call({ action: 'photo-sizes', urls: Array.from({ length: 201 }, (_, i) => PHOTO(i)) })).status, 400);
+  h.db.postsLog = 'error';
+  assert.deepEqual((await h.call({ action: 'photo-sizes', urls: [PHOTO(1)] })).body, { error: 'Request failed' });
 });
