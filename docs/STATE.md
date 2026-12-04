@@ -4,7 +4,8 @@ First snapshot taken 2026-09-21. Updated 2026-09-26 (§2 item 17, §1a render
 fix, items 20–21), 2026-12-04 (§1g phone verification), and **2026-12-04
 morning**: the header, the §1a bucket types, §1b (social posting now runs on
 GitHub Actions dispatched by pg_cron, not n8n) and §2a; 2026-12-04 ~08:45 UTC:
-**§1h booking abuse limits live**, §2 items 25–27.
+**§1h booking abuse limits live**, §2 items 25–27; ~09:56 UTC: §1h
+ban/cleanup deletions and §1i `phone_key` Migration A, item 27 resolved.
 
 > **Current state, verified 2026-12-04 ~07:40 UTC.** **108 approved
 > listings** (`public_properties`). The live sitemap has **145 URLs**, 108 of
@@ -883,7 +884,21 @@ under per-account → per-IP → per-property locks:
   demotes or rewrites an admin row. All kinds still suppress email.
 - **TEST HATCH:** secret `BOOKING_LIMITS_TEST_HATCH_ACCOUNTS` (comma-separated
   account uuids) skips rate/abandoned/unpaid, never the ban; logged and
-  recorded in `booking_limit_test_hatch_uses`. **Unset = closed** (as of rollout).
+  recorded in `booking_limit_test_hatch_uses`. **Set 08:47 UTC to one
+  account, `043d2786-a73f-4efb-9ca5-635486e0bccb` (owner test account)**;
+  unset = closed.
+- **Ban vs cleanup (fixed 2026-12-04, was item 27).** Migration
+  `20261204130000_blocked_emails_cleanup_kind.sql` (08:50:04 UTC): `kind` is
+  derived from `source` only — `manual_block`/`deleted_from_supabase` →
+  `admin_ban`, `deleted_cleanup` → `admin_cleanup`, mailer sources →
+  `bounce`. A cleanup never lifts or rewrites a ban; a bounce never rewrites
+  an admin row. `admin-user-management` (08:50:23 UTC, index.ts/deletion.ts/
+  gate.ts hashes match `main`): `delete-user` **requires** `mode: ban|cleanup`
+  (no default; refused before the auth user is deleted); `check-email` now
+  refuses sign-up **only** for `admin_ban` (before: any row, so cleanups and
+  bounces were permanent sign-up bans). Admin panel (`ba94735`): required
+  Ban/Cleanup choice, kind badge per blocked row. Live check: ban → blocked,
+  cleanup → allowed, bounce → allowed.
 - Guest messages (en/ka/ru) in `src/lib/bookingLimits.ts` +
   `property.detail.*`; each says what happened, what to do, "Nothing was charged".
 - Live check 08:43 UTC on the test listing `0ea55fdd` (owner account, 3 seeded
@@ -893,6 +908,30 @@ under per-account → per-IP → per-property locks:
 - Tests: `supabase/tests/db/booking_limits_test.py` (local PG17),
   `concurrency_test.py`, bog-payment `handler.test.ts`,
   `tests/frontend/bookingLimits.test.ts`.
+
+---
+
+## 1i. `phone_key()` keys the full international number — applied 2026-12-04
+
+Migration `20261204140000_phone_key_international.sql`, applied 09:55:59 UTC
+(Migration A of phase 3). Key = `+` and the full number: every Georgian
+spelling (`995…`, `5…`, `+995…`, `0…`, `00995…`, spaced) → `+995` + 9 digits;
+`+`/`00` numbers kept whole; anything else bare digits, not guessed. Used by
+trigger `profiles_unique_contact`, `phone_in_use()`, trigger
+`profiles_protect_phone_verification`, index `profiles_phone_key_idx`.
+
+One transaction: lock `profiles` → snapshot old keys → drop index → replace
+function → rebuild index → abort (`PHONE_KEY_PREFLIGHT`) unless the partition
+of accounts into lines is unchanged. Post-check
+(`supabase/tests/db/phone_key_postcheck.sql`) 09:56 UTC: index valid,
+index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
+(8 accounts, pre-trigger). `phone_verified_test.py --linked` 5/5.
+
+- Rollback: `supabase/rollbacks/20261204140000_phone_key_international.rollback.sql`
+  — refuses once two stored numbers share their last 9 digits.
+- A Georgian number typed `+5…` (no 995) is now a different key from `5…`;
+  none stored. New-input validation belongs in phase 3's phone-otp.
+- Tests: `supabase/tests/db/phone_key_test.py` (local PG17).
 
 ---
 
@@ -1047,14 +1086,13 @@ under per-account → per-IP → per-property locks:
     the host must reach a guest arriving tomorrow). The host still gets the
     guest's details as today. One rule, tested both ways; booking-handler
     deploy with hash check.
-26. **Phase 3 (foreign guests) is next; Migration A (`phone_key`) was parked
-    until §1h was live — it is now.** Control 1: email-method guests pay by
+26. **Phase 3 (foreign guests) in progress.** Migration A (`phone_key`)
+    applied 2026-12-04 (§1i); next Migration B (`verification_method`),
+    phone-otp, bog-payment, booking-handler, frontend. Control 1: email-method guests pay by
     card only. The two pay-at-property-only listings are Twin Villa in
     Sager (`89ab859e`) and კოტეჯი ჟა ღე (`9da5f832`), both 0 bookings.
-27. **Future admin "cleanup" deletions become bans** (§1h): the admin panel
-    has no way to mark a delete as housekeeping, so any new
-    delete-user/block-email row is `admin_ban`. Only the April `unconfirmed`
-    row is `admin_cleanup`.
+27. ~~Future admin "cleanup" deletions become bans~~ — **resolved
+    2026-12-04** (§1h "Ban vs cleanup").
 
 ---
 
