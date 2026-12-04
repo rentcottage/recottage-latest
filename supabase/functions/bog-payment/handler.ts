@@ -567,12 +567,20 @@ const LIMIT_RESPONSES: Record<string, number> = {
   BOOKING_RATE_LIMITED: 429,
   BOOKING_PAUSED: 429,
   UNPAID_LIMIT: 409,
-  // Backstop in the bookings trigger (20261204150000); create-order refuses first.
-  EMAIL_METHOD_CARD_ONLY: 403,
 };
+
+// Not a limit: control 1's backstop in the bookings trigger (20261204150000).
+// create-order refuses first; this only maps the database's own refusal.
+const CARD_ONLY_CODE = 'EMAIL_METHOD_CARD_ONLY';
 
 function bookingLimitResponse(err: any): Response | null {
   if (!err) return null;
+  if (new RegExp(`\\b${CARD_ONLY_CODE}\\b`).test(String(err.message ?? ''))) {
+    return new Response(JSON.stringify({ error: CARD_ONLY_CODE }), {
+      status: 403,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
   const code = Object.keys(LIMIT_RESPONSES).find((c) => new RegExp(`\\b${c}\\b`).test(String(err.message ?? '')));
   if (!code) return null;
   let detail: Record<string, unknown> = {};
