@@ -6,7 +6,10 @@ import Button from '../../components/base/Button';
 import BookingCard from './components/BookingCard';
 import PhoneVerifyModal from '../../components/feature/PhoneVerifyModal';
 import { supabase } from '../../lib/supabase';
-import { normalizeGeoPhone } from '../../lib/otp';
+import { normalizeGeoPhone, setInternationalPhone } from '../../lib/otp';
+import { bookingIdentity, displayPhone, entryFromStored, resolvePhone, type PhoneEntry } from '../../lib/intlPhone';
+import { phoneErrorText } from '../../lib/phoneMessages';
+import PhoneInput from '../../components/ui/PhoneInput';
 import { useAuth, ensurePhoneVerification } from '../../hooks/useAuth';
 import { useT } from '../../i18n';
 import type { Booking } from '../../lib/supabase';
@@ -58,8 +61,12 @@ export default function Profile() {
   const [emailStatus, setEmailStatus] = useState<{ kind: 'sent' | 'error'; text: string } | null>(null);
   const [emailSaving, setEmailSaving] = useState(false);
 
-  // Phone verification: changing the number requires re-verifying it by SMS.
-  const [phoneVerified, setPhoneVerified] = useState(false);
+  // Phone verification: changing the number requires re-verifying it.
+  // Phase 3: how the number on file was proven — 'sms' (Georgian, by code) or
+  // 'email' (international, by the account's email). null = not proven yet.
+  const [phoneMethod, setPhoneMethod] = useState<'sms' | 'email' | null>(null);
+  // The phone field while editing: picked country + what was typed.
+  const [phoneEntry, setPhoneEntry] = useState<PhoneEntry>(() => entryFromStored(''));
   // The number shown comes from the database only. Until that read lands the
   // field shows "…", never "—" — a dash reads as "no number saved", and a user
   // who believes that re-enters their own number and is told it is "already
@@ -89,7 +96,7 @@ export default function Profile() {
   const loadProfileFromSupabase = async (userId: string, redeemSignupVerification = true) => {
     const { data } = await supabase
       .from('profiles')
-      .select('avatar_url, phone, phone_verified, first_name, last_name, full_name, email')
+      .select('avatar_url, phone, phone_verified, verification_method, first_name, last_name, full_name, email')
       .eq('id', userId)
       .maybeSingle();
 
@@ -99,7 +106,7 @@ export default function Profile() {
       setAvatarUrl(data.avatar_url);
     }
 
-    setPhoneVerified(!!data.phone_verified);
+    setPhoneMethod(bookingIdentity(data));
 
     // Always sync phone from Supabase — this is the authoritative source
     // regardless of what's in localStorage
@@ -132,7 +139,7 @@ export default function Profile() {
     // makes a network call for every unverified account, and the page used to
     // wait on it before showing anything), and re-read only if it changed
     // something.
-    if (redeemSignupVerification && !data.phone_verified) {
+    if (redeemSignupVerification && !bookingIdentity(data)) {
       const redeemed = await Promise.race([
         ensurePhoneVerification(userId).catch(() => false),
         new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000)),
@@ -320,18 +327,23 @@ export default function Profile() {
       return;
     }
 
-    // Phone is required and must be a valid Georgian number (so it can be SMS-verified).
-    const normalizedNew = normalizeGeoPhone(editForm.phone);
-    if (!normalizedNew) {
-      setSaveProfileError(t('account.profile.validPhoneError'));
+    // Phone is required: a valid Georgian number (verified by SMS) or, since
+    // phase 3, a valid number of another country (confirmed by email).
+    const resolved = await resolvePhone(phoneEntry);
+    if (!resolved.ok) {
+      setSaveProfileError(resolved.code === 'INVALID_GEORGIAN' || resolved.code === 'EMPTY'
+        ? t('account.profile.validPhoneError')
+        : phoneErrorText(resolved.code, t));
       return;
     }
+    const normalizedNew = resolved.value;
 
     const email = user?.email;
     if (!email || !user) return;
 
-    // Did the number change from the one already on file?
-    const normalizedCurrent = normalizeGeoPhone(userProfile.phone) ?? '';
+    // Did the number change from the one already on file? (Georgian: gateway
+    // form; international: E.164, as stored.)
+    const normalizedCurrent = normalizeGeoPhone(userProfile.phone) ?? (userProfile.phone ?? '').replace(/[\s().\-]/g, '');
     const phoneChanged = normalizedNew !== normalizedCurrent;
 
     setSaveProfileError('');
@@ -361,6 +373,19 @@ export default function Profile() {
         return;
       }
 
+      if (phoneChanged && resolved.kind === 'international') {
+        // No SMS can reach it: phone-otp saves it and the account's email is
+        // the proof (set-international). No second step.
+        const saved = await setInternationalPhone(normalizedNew);
+        if (!saved.ok) {
+          setSaveProfileError(phoneErrorText(saved.code, t));
+          return;
+        }
+        window.dispatchEvent(new CustomEvent('rc:phone-verified'));
+        handleProfilePhoneVerified(saved.phone, 'email', { ...editForm, phone: saved.phone });
+        return;
+      }
+
       if (phoneChanged) {
         // Reflect the saved name/email locally but keep the OLD phone until the
         // new one is verified, then open the SMS verification modal.
@@ -387,14 +412,15 @@ export default function Profile() {
   };
 
   // Called by PhoneVerifyModal once the NEW number is verified. The phone-otp
-  // function has already written phone + phone_verified=true for this user.
-  const handleProfilePhoneVerified = (normalizedPhone: string) => {
+  // function has already written it: phone + phone_verified=true (SMS), or
+  // phone + verification_method='email' (international, set-international).
+  const handleProfilePhoneVerified = (normalizedPhone: string, method: 'sms' | 'email' = 'sms', base: UserProfile = userProfile) => {
     setVerifyOpen(false);
-    setPhoneVerified(true);
+    setPhoneMethod(method);
     if (user) dbPhoneRef.current = { userId: user.id, phone: normalizedPhone };
     // Base on userProfile so this works both from Edit Profile and the read-view
-    // "Verify now" button.
-    const merged = { ...userProfile, phone: normalizedPhone };
+    // "Verify now" button (Save passes the edited name along).
+    const merged = { ...base, phone: normalizedPhone };
     setEditForm(merged);
     setUserProfile(merged);
     const emailKey = user?.email;
@@ -440,6 +466,12 @@ export default function Profile() {
       setEmailSaving(false);
     }
   };
+
+  // Each time editing starts, the picker starts from the number on file.
+  useEffect(() => {
+    if (isEditing) setPhoneEntry(entryFromStored(userProfile.phone));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEditing]);
 
   const handleCancelEdit = () => {
     setEditForm(userProfile);
@@ -816,23 +848,18 @@ export default function Profile() {
                         <label className="block text-xs md:text-sm font-medium text-gray-700 mb-1.5 md:mb-2">
                           {t('account.profile.phone')} <span className="text-red-500">*</span>
                         </label>
-                        <div className="relative">
-                          <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
-                            <i className="ri-phone-line text-gray-400 text-sm"></i>
-                          </div>
-                          <input
-                            type="tel"
-                            required
-                            value={editForm.phone}
-                            onChange={(e) => {
-                              setEditForm(prev => ({ ...prev, phone: e.target.value }));
-                              if (saveProfileError) setSaveProfileError('');
-                            }}
-                            placeholder={t('account.profile.phonePlaceholder')}
-                            className="w-full pl-9 pr-3 py-2.5 md:py-3 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500 focus:border-transparent"
-                          />
-                        </div>
-                        <p className="text-xs text-gray-400 mt-1">{t('account.profile.phoneHint')}</p>
+                        <PhoneInput
+                          value={phoneEntry}
+                          onChange={(next) => {
+                            setPhoneEntry(next);
+                            if (saveProfileError) setSaveProfileError('');
+                          }}
+                          required
+                          fieldClassName="w-full px-3 py-2.5 md:py-3 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500 focus-within:ring-2 focus-within:ring-red-500 focus:border-transparent"
+                        />
+                        <p className="text-xs text-gray-400 mt-1">
+                          {phoneEntry.country === 'GE' ? t('account.profile.phoneHint') : t('account.intlPhone.modalNote')}
+                        </p>
                       </div>
                     </div>
 
@@ -900,11 +927,12 @@ export default function Profile() {
                         <label className="block text-xs md:text-sm font-medium text-gray-500">{t('account.profile.phone')}</label>
                         <div className="mt-0.5 flex items-center gap-2 flex-wrap">
                           <p className="text-sm md:text-base text-gray-900">
-                            {userProfile.phone || (phoneLoadedFor === user?.id ? '—' : '…')}
+                            {displayPhone(userProfile.phone) || (phoneLoadedFor === user?.id ? '—' : '…')}
                           </p>
-                          {userProfile.phone && (phoneVerified ? (
+                          {userProfile.phone && (phoneMethod ? (
                             <span className="inline-flex items-center gap-1 text-xs font-medium text-green-600 bg-green-50 border border-green-200 rounded-full px-2 py-0.5">
-                              <i className="ri-checkbox-circle-line"></i> {t('account.profile.verified')}
+                              <i className={phoneMethod === 'email' ? 'ri-mail-check-line' : 'ri-checkbox-circle-line'}></i>{' '}
+                              {phoneMethod === 'email' ? t('account.intlPhone.methodEmail') : t('account.intlPhone.methodSms')}
                             </span>
                           ) : (
                             <>
@@ -914,7 +942,7 @@ export default function Profile() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setVerifyPhone(normalizeGeoPhone(userProfile.phone) ?? userProfile.phone);
+                                  setVerifyPhone(userProfile.phone);
                                   setVerifyOpen(true);
                                 }}
                                 className="inline-flex items-center gap-1 text-xs font-semibold text-red-500 hover:text-red-600 cursor-pointer"

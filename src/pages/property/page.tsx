@@ -24,7 +24,7 @@ import { isStayUnavailable, parseUnavailableRanges, type UnavailableRange } from
 import { buildListingSchema } from '../../lib/listingSchema';
 import { eligibilityFor, type BookingEligibility } from '../../lib/bookingEligibility';
 import { bookingLimitMessage } from '../../lib/bookingLimits';
-import { normalizeGeoPhone, formatGeoPhone } from '../../lib/otp';
+import { normalizeGeoPhone } from '../../lib/otp';
 import { ensurePhoneVerification } from '../../hooks/useAuth';
 
 const BOOKING_FN_URL = 'https://fkjkyzpunatzkovqxyzp.supabase.co/functions/v1/bog-payment?action=create-order';
@@ -68,12 +68,17 @@ export default function PropertyDetail() {
   const [bookingErrorCode, setBookingErrorCode] = useState<'phone_unverified' | null>(null);
   // Can this visitor book? Known before they pick dates or solve the captcha.
   const [eligibility, setEligibility] = useState<BookingEligibility>({ status: 'checking' });
+  // Phase 3: a guest whose number is confirmed by email pays by card only.
+  const cardOnly = eligibility.status === 'eligible' && eligibility.identity === 'email';
   const [eligibilityUserId, setEligibilityUserId] = useState('');
   const [verifyOpen, setVerifyOpen] = useState(false);
   const [phoneJustVerified, setPhoneJustVerified] = useState(false);
   const [authView, setAuthView] = useState<'login' | 'signup' | null>(null);
   const [contactPrefill, setContactPrefill] = useState<{ subject: string; message: string } | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<'pay_now' | 'pay_at_property'>('pay_at_property');
+  useEffect(() => {
+    if (cardOnly) setPaymentMethod('pay_now');
+  }, [cardOnly, paymentMethod]);
   const [showFullDesc, setShowFullDesc] = useState(false);
   const [showAllAmenities, setShowAllAmenities] = useState(false);
   const [saved, setSaved] = useState(false); // decorative only — no favorites backend
@@ -134,7 +139,8 @@ export default function PropertyDetail() {
   }, []);
 
   // Booking eligibility — the same rule bog-payment applies at the end
-  // (profiles.phone_verified), checked as soon as the page knows who is here
+  // (bookingIdentity: SMS-verified, or an email-method international number,
+  // which may pay by card only), checked as soon as the page knows who is here
   // and again whenever they sign in or out. A failed read falls back to
   // "eligible": the server still decides, and its refusal is handled below.
   // Same auth-lock rule as above: defer the query out of the callback.
@@ -151,7 +157,7 @@ export default function PropertyDetail() {
     await ensurePhoneVerification(userId).catch(() => false);
     const { data, error } = await supabase
       .from('profiles')
-      .select('phone, phone_verified')
+      .select('phone, phone_verified, verification_method')
       .eq('id', userId)
       .maybeSingle();
     if (seq !== eligibilitySeq.current) return; // a newer check started
@@ -456,8 +462,9 @@ export default function PropertyDetail() {
     // The widget only offers Book once the visitor can book; this is the
     // backstop if the state changed under it.
     if (eligibility.status === 'signed_out') { openLoginFromWidget(); return; }
-    if (eligibility.status === 'phone_unverified' && !eligibility.georgian) { openContactFromWidget(); return; }
     if (eligibility.status === 'phone_missing' || eligibility.status === 'phone_unverified') { setVerifyOpen(true); return; }
+    if (cardOnly && (property?.accepted_payment_methods === 'pay_at_property_only' || !FEATURE_FLAGS.ENABLE_PAY_NOW)) { openContactFromWidget(); return; }
+    const method = cardOnly ? 'pay_now' : paymentMethod;
 
     if (!bookingCaptchaToken) {
       setSubmitStatus('error');
@@ -512,7 +519,7 @@ export default function PropertyDetail() {
           guests: parseInt(guests),
           price_per_night: currentPricePerNight,
           total_price: getTotalPrice(),
-          payment_method: paymentMethod,
+          payment_method: method,
           captcha_token: bookingCaptchaToken,
           corporate_id: corporateId,
         }),
@@ -560,6 +567,16 @@ export default function PropertyDetail() {
         // The server's phone check (profiles.phone_verified). Normally caught
         // when the widget opened; this covers a state change in between.
         // Nothing was created or charged.
+        // Phase 3: an email-method guest (international number) pays by card
+        // only. The widget already hides pay-at-property; this is the backstop.
+        if (response.status === 403 && errMsg === 'EMAIL_METHOD_CARD_ONLY') {
+          setPaymentMethod('pay_now');
+          setBookingError(t('account.intlPhone.cardOnlyError'));
+          setSubmitStatus('error');
+          setBookingCaptchaToken('');
+          void refreshEligibility(session.user.id);
+          return;
+        }
         if (response.status === 403 && errMsg === 'PHONE_NOT_VERIFIED') {
           setBookingErrorCode('phone_unverified');
           setBookingError(t('property.detail.phoneNotVerified'));
@@ -1020,13 +1037,7 @@ export default function PropertyDetail() {
       <PhoneVerifyModal
         open={verifyOpen && !!eligibilityUserId}
         userId={eligibilityUserId}
-        initialPhone={(() => {
-          // A number the gateway cannot reach is not offered again: "Use a
-          // Georgian number" starts from an empty field.
-          if (eligibility.status !== 'phone_unverified' || !eligibility.georgian) return '';
-          const n = normalizeGeoPhone(eligibility.phone);
-          return n ? formatGeoPhone(n) : eligibility.phone;
-        })()}
+        initialPhone={eligibility.status === 'phone_unverified' ? eligibility.phone : ''}
         title={t('property.booking.verifyModalTitle')}
         reason={t('property.booking.verifyModalReason')}
         onVerified={handlePhoneVerified}

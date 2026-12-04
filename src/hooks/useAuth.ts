@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
-import { attachPhoneVerification, claimPhoneVerification } from '../lib/otp';
+import { attachPhoneVerification, claimPhoneVerification, setInternationalPhone } from '../lib/otp';
+import { isInternationalStored } from '../lib/intlPhone';
 
 export interface AuthState {
   user: User | null;
@@ -174,16 +175,24 @@ export async function upsertProfile(user: User): Promise<void> {
  * was opened on another device, on a different origin, or not at all because
  * the user simply logged in.
  *
- * Returns true when the profile went from unverified to verified.
+ * Phase 3: an account that signed up with a non-Georgian number (no SMS) has
+ * it confirmed here through its email instead — set-international, once the
+ * email is confirmed (the server checks that; before it, this does nothing).
+ *
+ * Returns true when the profile gained a booking identity (SMS or email).
  */
 export async function ensurePhoneVerification(userId: string): Promise<boolean> {
   const { data: profile } = await supabase
     .from('profiles')
-    .select('phone_verified')
+    .select('phone, phone_verified, verification_method')
     .eq('id', userId)
     .maybeSingle();
   if (profile?.phone_verified) return false;
-  return (await claimPhoneVerification()) !== null;
+  if ((await claimPhoneVerification()) !== null) return true;
+  if (profile && !profile.verification_method && isInternationalStored(profile.phone)) {
+    return (await setInternationalPhone(String(profile.phone))).ok;
+  }
+  return false;
 }
 
 const USER_MGMT_URL = `${import.meta.env.VITE_PUBLIC_SUPABASE_URL}/functions/v1/admin-user-management`;

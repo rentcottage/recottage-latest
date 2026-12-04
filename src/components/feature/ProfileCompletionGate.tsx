@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../../lib/supabase';
 import PhoneVerifyModal from './PhoneVerifyModal';
+import { bookingIdentity } from '../../lib/intlPhone';
 import { useT } from '../../i18n';
 
 interface Props {
@@ -22,8 +23,8 @@ interface MissingFields {
  * - first name and/or last name (shown first)
  * - a *verified* phone number (shown after name is complete)
  *
- * The phone step runs SMS verification (PhoneVerifyModal) — collecting a phone
- * isn't enough; it must be verified. Manual email sign-ups already verify their
+ * The phone step runs PhoneVerifyModal — collecting a phone isn't enough; it
+ * must be verified by SMS (Georgian) or confirmed by email (international). Manual email sign-ups already verify their
  * phone during registration.
  */
 export default function ProfileCompletionGate({ children }: Props) {
@@ -57,14 +58,15 @@ export default function ProfileCompletionGate({ children }: Props) {
 
     const { data: profile } = await supabase
       .from('profiles')
-      .select('first_name, last_name, phone, phone_verified')
+      .select('first_name, last_name, phone, phone_verified, verification_method')
       .eq('id', session.user.id)
       .maybeSingle();
 
     const missingFirst = !profile?.first_name || profile.first_name.trim().length === 0;
     const missingLast = !profile?.last_name || profile.last_name.trim().length === 0;
-    // Phone step is needed if there's no phone OR it was never SMS-verified.
-    const missingPhone = !profile?.phone || profile.phone.trim().length === 0 || !profile.phone_verified;
+    // Phone step is needed until the number is a booking identity: verified by
+    // SMS, or (phase 3) an international number confirmed by email.
+    const missingPhone = !profile?.phone || profile.phone.trim().length === 0 || !bookingIdentity(profile);
 
     if (profile?.phone) setPhone(profile.phone);
 

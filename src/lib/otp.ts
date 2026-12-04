@@ -3,6 +3,9 @@
 // the same way checkEmailBlocked() calls admin-user-management.
 
 import { supabase } from './supabase';
+import { normalizeGeoPhone, formatGeoPhone } from './geoPhone';
+
+export { normalizeGeoPhone, formatGeoPhone };
 
 const OTP_FN_URL = `${import.meta.env.VITE_PUBLIC_SUPABASE_URL}/functions/v1/phone-otp`;
 
@@ -17,20 +20,6 @@ async function authHeaders(): Promise<Record<string, string>> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-/** Normalize a Georgian number to the gateway format: 995 + 9 digits. Returns null if invalid. */
-export function normalizeGeoPhone(input: string): string | null {
-  let d = (input ?? '').replace(/\D/g, '');
-  if (d.startsWith('00')) d = d.slice(2);
-  if (d.startsWith('995')) {
-    // already country-coded
-  } else if (d.length === 10 && d.startsWith('0')) {
-    d = '995' + d.slice(1);
-  } else if (d.length === 9) {
-    d = '995' + d;
-  }
-  return /^995\d{9}$/.test(d) ? d : null;
-}
-
 /**
  * True for the "number already belongs to another account" refusal, from the
  * phone-otp function (409) or from the signup pre-check (PHONE_TAKEN_MESSAGE in
@@ -39,12 +28,6 @@ export function normalizeGeoPhone(input: string): string | null {
  */
 export function isPhoneTakenError(message: string | null | undefined): boolean {
   return !!message && /already registered to another account/i.test(message);
-}
-
-/** Pretty form: +995 555 12 34 56 */
-export function formatGeoPhone(normalized: string): string {
-  const m = /^995(\d{3})(\d{2})(\d{2})(\d{2})$/.exec(normalized);
-  return m ? `+995 ${m[1]} ${m[2]} ${m[3]} ${m[4]}` : `+${normalized}`;
 }
 
 interface SendResult { ok: boolean; error?: string; cooldownSec?: number; expiresInSec?: number }
@@ -138,5 +121,35 @@ export async function claimPhoneVerification(): Promise<string | null> {
     return res.ok && data.ok ? (data.phone as string) : null;
   } catch {
     return null;
+  }
+}
+
+export type InternationalPhoneResult =
+  | { ok: true; phone: string; country: string | null }
+  | { ok: false; code: string; error: string };
+
+/**
+ * Phase 3 email path: save a non-Georgian number on the signed-in account,
+ * confirmed by the account's (confirmed) email instead of an SMS. phone-otp
+ * checks it with the same classifyInternational() the picker used, stores it
+ * as E.164 and sets verification_method 'email'. Such a guest may book, card
+ * payment only. Codes: NOT_SIGNED_IN, EMAIL_NOT_CONFIRMED, NO_PROFILE,
+ * SMS_VERIFIED_ACCOUNT, NOT_INTERNATIONAL, INVALID_NUMBER, GEORGIAN_NUMBER,
+ * PHONE_IN_USE, NETWORK.
+ */
+export async function setInternationalPhone(phone: string): Promise<InternationalPhoneResult> {
+  try {
+    const headers = await authHeaders();
+    if (!('Authorization' in headers)) return { ok: false, code: 'NOT_SIGNED_IN', error: 'Not signed in.' };
+    const res = await fetch(OTP_FN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ action: 'set-international', phone }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) return { ok: true, phone: String(data.phone), country: data.country ?? null };
+    return { ok: false, code: String(data.code ?? 'ERROR'), error: String(data.error ?? 'Could not save the phone number.') };
+  } catch {
+    return { ok: false, code: 'NETWORK', error: 'Network error. Please try again.' };
   }
 }

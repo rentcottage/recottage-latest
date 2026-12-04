@@ -2,7 +2,10 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import HCaptchaLib from '@hcaptcha/react-hcaptcha';
 import { signUpWithEmail, signInWithGoogle, checkRegistrationAvailability, EMAIL_TAKEN_MESSAGE } from '../../hooks/useAuth';
-import { normalizeGeoPhone, formatGeoPhone, sendPhoneOtp, verifyPhoneOtp, isPhoneTakenError } from '../../lib/otp';
+import { formatGeoPhone, sendPhoneOtp, verifyPhoneOtp, isPhoneTakenError } from '../../lib/otp';
+import { DEFAULT_COUNTRY, displayPhone, resolvePhone, type PhoneEntry } from '../../lib/intlPhone';
+import { phoneErrorText } from '../../lib/phoneMessages';
+import PhoneInput from '../../components/ui/PhoneInput';
 import SEO from '../../components/feature/SEO';
 import PasswordInput from '../../components/ui/PasswordInput';
 import { useApprovedCount } from '../../hooks/useApprovedCount';
@@ -20,11 +23,15 @@ export default function RegisterPage() {
     firstName: '',
     lastName: '',
     email: '',
-    phone: '',
     password: '',
     confirmPassword: '',
     acceptTerms: false,
   });
+  const [phone, setPhone] = useState<PhoneEntry>({ country: DEFAULT_COUNTRY, national: '' });
+  // Phase 3: a non-Georgian number gets no SMS. Its E.164 form goes on the
+  // account unverified, and is confirmed through the email on first sign-in
+  // (ensurePhoneVerification → set-international).
+  const [intlPhone, setIntlPhone] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [confirmationSent, setConfirmationSent] = useState(false);
@@ -62,8 +69,6 @@ export default function RegisterPage() {
     setError('');
     if (!form.firstName.trim() || !form.lastName.trim()) { setError('Please enter your first and last name.'); return; }
     if (!form.email.trim()) { setError('Please enter your email address.'); return; }
-    const normalized = normalizeGeoPhone(form.phone);
-    if (!normalized) { setError('Please enter a valid Georgian phone number (e.g. +995 555 12 34 56).'); return; }
     if (form.password.length < 6) { setError('Password must be at least 6 characters.'); return; }
     if (form.password !== form.confirmPassword) { setError(t('auth.passwordMismatch')); return; }
     if (!form.acceptTerms) { setError('Please accept the Terms and Privacy Policy to continue.'); return; }
@@ -72,12 +77,24 @@ export default function RegisterPage() {
 
     setLoading(true);
     try {
+      const resolved = await resolvePhone(phone);
+      if (!resolved.ok) { setError(phoneErrorText(resolved.code, t)); return; }
+      const normalized = resolved.value;
       // Availability is checked BEFORE the SMS goes out: an SMS costs money and
       // a duplicate signup can never succeed anyway, so there's no reason to
       // send one — and the visitor hears the real problem immediately.
       const { emailTaken, phoneTaken } = await checkRegistrationAvailability(form.email, normalized);
       if (emailTaken) { setError(EMAIL_TAKEN_MESSAGE); return; }
       if (phoneTaken) { setError(t('account.phoneVerifyModal.phoneTakenError')); return; }
+
+      if (resolved.kind === 'international') {
+        setIntlPhone(normalized);
+        setOtpSentTo('');
+        setOtpError('');
+        setStep('verify');
+        return;
+      }
+      setIntlPhone('');
 
       const { ok, error: sendErr } = await sendPhoneOtp(normalized);
       if (!ok) {
@@ -124,7 +141,7 @@ export default function RegisterPage() {
       // otpClaimToken below sent '' on the first try and the server-side
       // binding was silently skipped.
       let claimToken = otpClaimToken;
-      if (!otpVerified) {
+      if (!intlPhone && !otpVerified) {
         if (otpCode.replace(/\D/g, '').length !== 6) {
           setOtpError(t('account.authModals.enterSixDigitError'));
           return;
@@ -148,10 +165,10 @@ export default function RegisterPage() {
         form.lastName,
         form.email,
         form.password,
-        otpSentTo,
+        intlPhone || otpSentTo,
         captchaToken,
-        true, // phone proven by SMS just now
-        claimToken,
+        !intlPhone, // Georgian: proven by SMS just now. International: confirmed by email later.
+        intlPhone ? undefined : claimToken,
       );
       if (err) {
         setOtpError(isPhoneTakenError(err) ? t('account.phoneVerifyModal.phoneTakenError') : err);
@@ -258,17 +275,26 @@ export default function RegisterPage() {
                 </div>
 
                 <h1 className="text-[22px] font-extrabold text-ink mb-1.5">
-                  {step === 'verify' ? t('account.authModals.verifyYourPhone') : t('auth.createAccount')}
+                  {step === 'verify'
+                    ? (intlPhone ? t('account.intlPhone.signupTitle') : t('account.authModals.verifyYourPhone'))
+                    : t('auth.createAccount')}
                 </h1>
                 <p className="text-sm text-soft mb-5">
                   {step === 'verify'
-                    ? `${t('account.authModals.weSentSixDigitCodePre')} ${formatGeoPhone(otpSentTo)}`
+                    ? (intlPhone
+                      ? t('account.intlPhone.signupBody', { phone: displayPhone(intlPhone) })
+                      : `${t('account.authModals.weSentSixDigitCodePre')} ${formatGeoPhone(otpSentTo)}`)
                     : t('auth.createAccountSub')}
                 </p>
 
                 {step === 'verify' ? (
                   <form onSubmit={handleVerifyAndCreate}>
-                    {!otpVerified ? (
+                    {intlPhone ? (
+                      <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2">
+                        <i className="ri-bank-card-line text-amber-600 mt-0.5"></i>
+                        <p className="text-sm text-amber-900">{t('account.intlPhone.cardOnlyNote')}</p>
+                      </div>
+                    ) : !otpVerified ? (
                       <>
                         <label className="block text-[12.5px] font-bold mb-1.5 text-center">
                           {t('account.authModals.verificationCode')}
@@ -371,12 +397,10 @@ export default function RegisterPage() {
                   />
 
                   <label className="block text-[12.5px] font-bold mt-3.5 mb-1.5">{t('auth.phone')} <span className="text-red-500">*</span></label>
-                  <input
-                    type="tel"
-                    value={form.phone}
-                    onChange={(e) => set('phone', e.target.value)}
-                    placeholder="+995 5XX XX XX XX"
-                    className="w-full text-[15px] px-3.5 py-3 border-[1.5px] border-line rounded-xl outline-none focus:border-red-500"
+                  <PhoneInput
+                    value={phone}
+                    onChange={setPhone}
+                    fieldClassName="w-full text-[15px] px-3.5 py-3 border-[1.5px] border-line rounded-xl outline-none focus:border-red-500 focus-within:border-red-500"
                     required
                   />
 

@@ -4,7 +4,7 @@ import { FEATURE_FLAGS } from '@/lib/featureFlags';
 import { useT } from '@/i18n';
 import { offerLabel, offerWindowParts, stayInWindow, type WidgetOffer } from '@/lib/hostOffers';
 import { needsAction, type BookingEligibility } from '@/lib/bookingEligibility';
-import { formatGeoPhone, normalizeGeoPhone } from '@/lib/otp';
+import { displayPhone } from '@/lib/intlPhone';
 
 const HCAPTCHA_SITE_KEY = '7c3ed03a-c4f2-4bd4-8bda-e8a291bc5ede';
 
@@ -149,50 +149,13 @@ function EligibilityNotice({
   eligibility,
   onVerifyPhone,
   onLogIn,
-  onContact,
   t,
 }: {
   eligibility: Exclude<BookingEligibility, { status: 'checking' } | { status: 'eligible' }>;
   onVerifyPhone: () => void;
   onLogIn: () => void;
-  onContact: () => void;
   t: BookingFormProps['t'];
 }) {
-  // A saved number the SMS gateway cannot reach (only +995 today): an honest
-  // message and a way to reach us, instead of a code that will never arrive.
-  // Replaced by the international-number path (phase 3).
-  if (eligibility.status === 'phone_unverified' && !eligibility.georgian) {
-    return (
-      <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-5" role="status">
-        <div className="flex items-start gap-2.5">
-          <div className="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0">
-            <i className="ri-global-line text-amber-600"></i>
-          </div>
-          <div className="min-w-0">
-            <p className="text-amber-900 font-semibold text-sm">{t('property.booking.foreignPhoneTitle')}</p>
-            <p className="text-amber-800 text-xs mt-1 leading-relaxed">{t('property.booking.foreignPhoneBody')}</p>
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
-              <button
-                type="button"
-                onClick={onContact}
-                className="inline-flex items-center gap-1.5 bg-red-500 hover:bg-red-600 text-white text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer whitespace-nowrap"
-              >
-                {t('property.booking.contactUsBtn')}
-              </button>
-              <button
-                type="button"
-                onClick={onVerifyPhone}
-                className="text-xs font-semibold text-amber-900 underline underline-offset-2 cursor-pointer whitespace-nowrap"
-              >
-                {t('property.booking.useGeorgianNumberBtn')}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   let icon = 'ri-smartphone-line';
   let title: string;
   let body: string;
@@ -209,10 +172,11 @@ function EligibilityNotice({
     body = t('property.booking.eligibilityPhoneMissingBody');
     action = t('property.booking.eligibilityAddPhoneBtn');
   } else {
-    const normalized = normalizeGeoPhone(eligibility.phone);
+    // Georgian → verify by SMS. Any other number (phase 3) → confirm it via the
+    // account's email; the same modal does it, no code.
     title = t('property.booking.eligibilityPhoneUnverifiedTitle');
-    body = t('property.booking.eligibilityPhoneUnverifiedBody', { phone: normalized ? formatGeoPhone(normalized) : eligibility.phone });
-    action = t('property.booking.eligibilityVerifyPhoneBtn');
+    body = t('property.booking.eligibilityPhoneUnverifiedBody', { phone: displayPhone(eligibility.phone) });
+    action = eligibility.georgian ? t('property.booking.eligibilityVerifyPhoneBtn') : t('account.intlPhone.confirmNow');
   }
   return (
     <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-5" role="status">
@@ -278,7 +242,14 @@ function BookingForm({
   phoneJustVerified,
 }: BookingFormProps) {
   const blockedFromBooking = needsAction(eligibility) ? eligibility : null;
-  const canBook = eligibility.status === 'eligible';
+  // Phase 3: a guest whose number is confirmed by email pays by card only
+  // (bog-payment EMAIL_METHOD_CARD_ONLY). A listing with no card payment
+  // cannot be booked online by them: say so, and offer contact.
+  const acceptedPayments = (property?.accepted_payment_methods as 'online_only' | 'pay_at_property_only' | 'both') || 'both';
+  const onlineAvailable = FEATURE_FLAGS.ENABLE_PAY_NOW && (acceptedPayments === 'online_only' || acceptedPayments === 'both');
+  const cardOnly = eligibility.status === 'eligible' && eligibility.identity === 'email';
+  const cardOnlyBlocked = cardOnly && !onlineAvailable;
+  const canBook = eligibility.status === 'eligible' && !cardOnlyBlocked;
   const nights = calculateNights();
   const isBlocked = checkIn && checkOut ? isDateRangeBlocked(checkIn, checkOut) : false;
   const conflictPlatforms = checkIn && checkOut ? getICalConflictPlatforms(checkIn, checkOut) : [];
@@ -327,7 +298,7 @@ function BookingForm({
 
       {/* Can't book yet → say so now, with the fix, before dates and captcha. */}
       {blockedFromBooking && (
-        <EligibilityNotice eligibility={blockedFromBooking} onVerifyPhone={onVerifyPhone} onLogIn={onLogIn} onContact={onContact} t={t} />
+        <EligibilityNotice eligibility={blockedFromBooking} onVerifyPhone={onVerifyPhone} onLogIn={onLogIn} t={t} />
       )}
 
       {phoneJustVerified && canBook && submitStatus !== 'success' && (
@@ -532,8 +503,18 @@ function BookingForm({
       {(() => {
         const accepted = (property?.accepted_payment_methods as 'online_only' | 'pay_at_property_only' | 'both') || 'both';
         const showOnline = FEATURE_FLAGS.ENABLE_PAY_NOW && (accepted === 'online_only' || accepted === 'both');
-        const showAtProperty = accepted === 'pay_at_property_only' || accepted === 'both';
+        const showAtProperty = (accepted === 'pay_at_property_only' || accepted === 'both') && !cardOnly;
         const optionCount = (showOnline ? 1 : 0) + (showAtProperty ? 1 : 0);
+        if (cardOnlyBlocked) {
+          return (
+            <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-5" role="status">
+              <div className="flex items-start gap-2.5">
+                <i className="ri-global-line text-amber-600 mt-0.5"></i>
+                <p className="text-amber-900 text-xs leading-relaxed">{t('account.intlPhone.bookingCardOnlyUnavailable')}</p>
+              </div>
+            </div>
+          );
+        }
         return (
           <div className="mb-5">
             <label className="block text-xs font-semibold text-gray-700 mb-2">{t('property.booking.paymentMethodLabel')}</label>
@@ -573,6 +554,12 @@ function BookingForm({
                 </button>
               )}
             </div>
+            {cardOnly && (
+              <p className="mt-2 text-xs text-gray-500 leading-relaxed flex items-start gap-1.5">
+                <i className="ri-bank-card-line text-gray-400 mt-0.5"></i>
+                {t('account.intlPhone.bookingCardOnly')}
+              </p>
+            )}
           </div>
         );
       })()}
@@ -684,11 +671,7 @@ function BookingForm({
         <button
           type="button"
           onClick={
-            blockedFromBooking.status === 'signed_out'
-              ? onLogIn
-              : blockedFromBooking.status === 'phone_unverified' && !blockedFromBooking.georgian
-              ? onContact
-              : onVerifyPhone
+            blockedFromBooking.status === 'signed_out' ? onLogIn : onVerifyPhone
           }
           className="notranslate w-full py-3.5 rounded-xl font-bold text-base cursor-pointer whitespace-nowrap transition-colors bg-red-500 hover:bg-red-600 text-white"
           translate="no"
@@ -696,7 +679,7 @@ function BookingForm({
           {blockedFromBooking.status === 'signed_out'
             ? t('property.booking.eligibilityLogInBtn')
             : blockedFromBooking.status === 'phone_unverified' && !blockedFromBooking.georgian
-            ? t('property.booking.contactUsBtn')
+            ? t('account.intlPhone.confirmNow')
             : blockedFromBooking.status === 'phone_missing'
             ? t('property.booking.eligibilityAddPhoneBtn')
             : t('property.booking.eligibilityVerifyPhoneBtn')}
@@ -714,6 +697,15 @@ function BookingForm({
           translate="no"
         >
           {isSubmitting ? submittingLabel : eligibility.status === 'checking' ? t('property.booking.eligibilityChecking') : bookBtnLabel}
+        </button>
+      )}
+      {cardOnlyBlocked && !blockedFromBooking && (
+        <button
+          type="button"
+          onClick={onContact}
+          className="w-full mt-2 py-3 rounded-xl font-bold text-sm cursor-pointer whitespace-nowrap transition-colors border-2 border-red-500 text-red-600 hover:bg-red-50"
+        >
+          {t('property.booking.contactUsBtn')}
         </button>
       )}
 

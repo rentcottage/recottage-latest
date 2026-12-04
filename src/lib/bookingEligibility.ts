@@ -2,30 +2,35 @@
 // nobody picks dates and passes a captcha only to be refused at the last step.
 //
 // The rule mirrors the server's, which is the one that counts: bog-payment
-// refuses a booking unless the signed-in customer's profiles.phone_verified is
-// true (PHONE_NOT_VERIFIED, 403). Since 2026-12-03 that flag is written only by
-// the phone-otp function after a correct SMS code (docs/STATE.md §1g).
+// books only a customer with a booking identity (bookingIdentity, shared with
+// the server rule case for case): 'sms' — profiles.phone_verified, written only
+// by phone-otp after a correct SMS code — or, since phase 3, 'email' — an
+// email-method account with a full non-Georgian number, which may pay by card
+// only (EMAIL_METHOD_CARD_ONLY). Otherwise PHONE_NOT_VERIFIED, 403.
 //
 // Pure — no Supabase, no React — so tests/frontend can import it.
+
+import { bookingIdentity } from './intlPhone.ts';
 
 export type BookingEligibility =
   /** Not known yet (session / profile still loading). */
   | { status: 'checking' }
   | { status: 'signed_out' }
-  | { status: 'eligible' }
+  /** `identity` 'email' = card payment only. */
+  | { status: 'eligible'; identity?: 'sms' | 'email' }
   /** Signed in, no number on the profile. */
   | { status: 'phone_missing' }
   /**
-   * Signed in with a number that was never SMS-verified. `georgian` is false
-   * for a number the SMS gateway cannot reach (only +995 today) — those
-   * guests cannot fix it themselves until international numbers are
-   * supported.
+   * Signed in with a number that is not yet a booking identity. `georgian`:
+   * true → verify it by SMS; false → an international number, confirmed
+   * through the account's email (phone-otp set-international).
    */
   | { status: 'phone_unverified'; phone: string; georgian: boolean };
 
 export interface EligibilityProfile {
   phone?: string | null;
   phone_verified?: boolean | null;
+  verification_method?: string | null;
 }
 
 /**
@@ -38,7 +43,8 @@ export function eligibilityFor(
   normalizeGeoPhone: (input: string) => string | null,
 ): BookingEligibility {
   if (!signedIn) return { status: 'signed_out' };
-  if (profile?.phone_verified === true) return { status: 'eligible' };
+  const identity = bookingIdentity(profile);
+  if (identity) return { status: 'eligible', identity };
   const phone = (profile?.phone ?? '').trim();
   if (!phone) return { status: 'phone_missing' };
   return { status: 'phone_unverified', phone, georgian: normalizeGeoPhone(phone) !== null };

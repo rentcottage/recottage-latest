@@ -3,6 +3,10 @@ import { supabase } from '../../../lib/supabase';
 import { useAuth } from '../../../hooks/useAuth';
 import AuthModals from '../../../components/feature/AuthModals';
 import { useT } from '../../../i18n';
+import PhoneInput from '../../../components/ui/PhoneInput';
+import { DEFAULT_COUNTRY, resolvePhone, type PhoneEntry } from '../../../lib/intlPhone';
+import { formatGeoPhone } from '../../../lib/geoPhone';
+import { phoneErrorText } from '../../../lib/phoneMessages';
 
 interface Props {
   experienceType: string;
@@ -24,6 +28,7 @@ function todayISO() {
 export default function ExperienceBookingForm({ experienceType, experienceLabel }: Props) {
   const { t } = useT();
   const { isLoggedIn, loading: authLoading } = useAuth();
+  const [phone, setPhone] = useState<PhoneEntry>({ country: DEFAULT_COUNTRY, national: '' });
   const [form, setForm] = useState({
     customer_name: '',
     customer_email: '',
@@ -47,7 +52,11 @@ export default function ExperienceBookingForm({ experienceType, experienceLabel 
     setError(null);
 
     if (!form.customer_name.trim()) { setError(t('property.experienceForm.nameRequired')); return; }
-    if (!form.customer_phone.trim()) { setError(t('property.experienceForm.phoneRequired')); return; }
+    if (!phone.national.trim()) { setError(t('property.experienceForm.phoneRequired')); return; }
+    // Any country (phase 3). Stored readable: Georgian grouped, others E.164.
+    const resolved = await resolvePhone(phone);
+    if (!resolved.ok) { setError(phoneErrorText(resolved.code, t)); return; }
+    const customerPhone = resolved.kind === 'georgian' ? formatGeoPhone(resolved.value) : resolved.value;
     if (!form.preferred_date) { setError(t('property.experienceForm.dateRequired')); return; }
     if (parseInt(form.guests, 10) < 1) { setError(t('property.experienceForm.guestsMin')); return; }
 
@@ -80,7 +89,7 @@ export default function ExperienceBookingForm({ experienceType, experienceLabel 
         experience_id: isUuid ? experienceType : null,
         customer_name: form.customer_name.trim(),
         customer_email: form.customer_email.trim() || null,
-        customer_phone: form.customer_phone.trim(),
+        customer_phone: customerPhone,
         preferred_date: form.preferred_date,
         preferred_time: form.preferred_time || null,
         guests: parseInt(form.guests, 10),
@@ -109,7 +118,7 @@ export default function ExperienceBookingForm({ experienceType, experienceLabel 
         experienceType: dbType,
         customerName: form.customer_name.trim(),
         customerEmail: form.customer_email.trim() || null,
-        customerPhone: form.customer_phone.trim(),
+        customerPhone,
         preferredDate: form.preferred_date,
         preferredTime: form.preferred_time || null,
         guests: parseInt(form.guests, 10),
@@ -190,6 +199,7 @@ export default function ExperienceBookingForm({ experienceType, experienceLabel 
           onClick={() => {
             setSuccess(false);
             setForm({ customer_name: '', customer_email: '', customer_phone: '', preferred_date: '', preferred_time: '', guests: '1', message: '' });
+            setPhone({ country: DEFAULT_COUNTRY, national: '' });
           }}
           className="px-5 py-2.5 bg-gray-900 text-white text-sm font-medium rounded-lg cursor-pointer hover:bg-gray-700 transition-colors whitespace-nowrap"
         >
@@ -250,12 +260,10 @@ export default function ExperienceBookingForm({ experienceType, experienceLabel 
         <label className="block text-xs font-semibold text-gray-600 mb-1 md:mb-1.5">
           {t('property.experienceForm.phoneNumber')} <span className="text-red-400">*</span>
         </label>
-        <input
-          type="tel"
-          value={form.customer_phone}
-          onChange={(e) => set('customer_phone', e.target.value)}
-          placeholder={t('property.experienceForm.phonePlaceholder')}
-          className="w-full px-3 md:px-4 py-2 md:py-2.5 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-300"
+        <PhoneInput
+          value={phone}
+          onChange={setPhone}
+          fieldClassName="w-full px-3 md:px-4 py-2 md:py-2.5 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-300 focus-within:ring-2 focus-within:ring-red-300"
         />
       </div>
 

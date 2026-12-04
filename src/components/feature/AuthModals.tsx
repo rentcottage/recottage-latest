@@ -9,7 +9,10 @@ import {
   sendPasswordReset,
 } from '../../hooks/useAuth';
 import { FEATURE_FLAGS } from '../../lib/featureFlags';
-import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone, isPhoneTakenError } from '../../lib/otp';
+import { sendPhoneOtp, verifyPhoneOtp, formatGeoPhone, isPhoneTakenError } from '../../lib/otp';
+import { DEFAULT_COUNTRY, displayPhone, resolvePhone, type PhoneEntry } from '../../lib/intlPhone';
+import { phoneErrorText } from '../../lib/phoneMessages';
+import PhoneInput from '../ui/PhoneInput';
 import { useT } from '../../i18n';
 import PasswordInput from '../ui/PasswordInput';
 
@@ -79,6 +82,10 @@ export default function AuthModals({
   // Phone-verification (step 2) state
   const [signupStep, setSignupStep] = useState<SignupStep>('details');
   const [otpSentTo, setOtpSentTo] = useState('');   // normalized 995… number
+  const [signupPhone, setSignupPhone] = useState<PhoneEntry>({ country: DEFAULT_COUNTRY, national: '' });
+  // Phase 3: a non-Georgian number (E.164) gets no SMS; it is confirmed through
+  // the email on first sign-in (ensurePhoneVerification → set-international).
+  const [intlPhone, setIntlPhone] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpError, setOtpError] = useState('');
   const [otpVerified, setOtpVerified] = useState(false);
@@ -114,6 +121,8 @@ export default function AuthModals({
     setConfirmedEmail('');
     setSignupStep('details');
     setOtpSentTo('');
+    setIntlPhone('');
+    setSignupPhone({ country: DEFAULT_COUNTRY, national: '' });
     setOtpCode('');
     setOtpError('');
     setOtpVerified(false);
@@ -188,11 +197,6 @@ export default function AuthModals({
       setSignupError(t('account.authModals.enterEmailAddressError'));
       return;
     }
-    const normalized = normalizeGeoPhone(signupForm.phone);
-    if (!normalized) {
-      setSignupError(t('account.authModals.validPhoneError'));
-      return;
-    }
     if (signupForm.password.length < 8) {
       setSignupError(t('account.authModals.passwordLengthError'));
       return;
@@ -208,6 +212,22 @@ export default function AuthModals({
 
     setSignupLoading(true);
     try {
+      const resolved = await resolvePhone(signupPhone);
+      if (!resolved.ok) {
+        setSignupError(resolved.code === 'INVALID_GEORGIAN' || resolved.code === 'EMPTY'
+          ? t('account.authModals.validPhoneError')
+          : phoneErrorText(resolved.code, t));
+        return;
+      }
+      const normalized = resolved.value;
+      if (resolved.kind === 'international') {
+        setIntlPhone(normalized);
+        setOtpSentTo('');
+        setOtpError('');
+        setSignupStep('verify');
+        return;
+      }
+      setIntlPhone('');
       const { ok, error } = await sendPhoneOtp(normalized);
       if (!ok) {
         setSignupError(error ?? t('account.authModals.sendCodeFailedError'));
@@ -256,7 +276,7 @@ export default function AuthModals({
       // otpClaimToken below sent '' on the first try and the server-side
       // binding was silently skipped.
       let claimToken = otpClaimToken;
-      if (!otpVerified) {
+      if (!intlPhone && !otpVerified) {
         if (otpCode.replace(/\D/g, '').length !== 6) {
           setOtpError(t('account.authModals.enterSixDigitError'));
           return;
@@ -280,10 +300,10 @@ export default function AuthModals({
         signupForm.lastName,
         signupForm.email,
         signupForm.password,
-        otpSentTo,
+        intlPhone || otpSentTo,
         signupCaptchaToken,
-        true, // phone verified via SMS
-        claimToken,
+        !intlPhone, // Georgian: verified via SMS. International: confirmed by email later.
+        intlPhone ? undefined : claimToken,
       );
 
       if (error) {
@@ -653,7 +673,9 @@ export default function AuthModals({
                         </button>
                       )}
                       <h2 className="text-2xl font-bold text-gray-900">
-                        {signupStep === 'verify' ? t('account.authModals.verifyYourPhone') : t('account.authModals.createAccount')}
+                        {signupStep === 'verify'
+                          ? (intlPhone ? t('account.intlPhone.signupTitle') : t('account.authModals.verifyYourPhone'))
+                          : t('account.authModals.createAccount')}
                       </h2>
                     </div>
                     <button
@@ -728,20 +750,15 @@ export default function AuthModals({
                           <label className="block text-sm font-medium text-gray-700 mb-2">
                             {t('account.authModals.phoneNumber')} <span className="text-red-500">*</span>
                           </label>
-                          <div className="relative">
-                            <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
-                              <i className="ri-phone-line text-gray-400 text-sm"></i>
-                            </div>
-                            <input
-                              type="tel"
-                              required
-                              value={signupForm.phone}
-                              onChange={(e) => setSignupForm((p) => ({ ...p, phone: e.target.value }))}
-                              className="w-full pl-9 pr-3 py-3 border-[1.5px] border-line rounded-xl outline-none text-[15px] focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-colors"
-                              placeholder="+995 555 12 34 56"
-                            />
-                          </div>
-                          <p className="text-xs text-gray-400 mt-1">{t('account.authModals.phoneVerifyNote')}</p>
+                          <PhoneInput
+                            value={signupPhone}
+                            onChange={setSignupPhone}
+                            required
+                            fieldClassName="w-full px-3 py-3 border-[1.5px] border-line rounded-xl outline-none text-[15px] focus:border-red-500 focus:ring-1 focus:ring-red-500 focus-within:border-red-500 transition-colors"
+                          />
+                          <p className="text-xs text-gray-400 mt-1">
+                            {signupPhone.country === 'GE' ? t('account.authModals.phoneVerifyNote') : t('account.intlPhone.modalNote')}
+                          </p>
                         </div>
                         <div>
                           <label className="block text-sm font-medium text-gray-700 mb-2">{t('account.authModals.password')}</label>
@@ -804,10 +821,16 @@ export default function AuthModals({
                   {/* ── STEP 2: phone verification ── */}
                   {signupStep === 'verify' && (
                     <form onSubmit={handleSignupVerify} className="space-y-4">
-                      <p className="text-sm text-gray-500 text-center leading-relaxed">
-                        {t('account.authModals.weSentSixDigitCodePre')}{' '}
-                        <span className="font-medium text-gray-700">{formatGeoPhone(otpSentTo)}</span>.
-                      </p>
+                      {intlPhone ? (
+                        <p className="text-sm text-gray-500 leading-relaxed">
+                          {t('account.intlPhone.signupBody', { phone: displayPhone(intlPhone) })}
+                        </p>
+                      ) : (
+                        <p className="text-sm text-gray-500 text-center leading-relaxed">
+                          {t('account.authModals.weSentSixDigitCodePre')}{' '}
+                          <span className="font-medium text-gray-700">{formatGeoPhone(otpSentTo)}</span>.
+                        </p>
+                      )}
 
                       {otpError && (
                         <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2">
@@ -816,7 +839,12 @@ export default function AuthModals({
                         </div>
                       )}
 
-                      {!otpVerified ? (
+                      {intlPhone ? (
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex items-start gap-2">
+                          <i className="ri-bank-card-line text-amber-600 mt-0.5"></i>
+                          <p className="text-sm text-amber-900">{t('account.intlPhone.cardOnlyNote')}</p>
+                        </div>
+                      ) : !otpVerified ? (
                         <div>
                           <label className="block text-sm font-medium text-gray-700 mb-2 text-center">
                             {t('account.authModals.verificationCode')}

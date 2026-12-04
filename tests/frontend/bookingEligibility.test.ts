@@ -60,13 +60,13 @@ test('the widget shows a fix-it notice exactly when the visitor cannot book yet'
   assert.equal(needsAction({ status: 'phone_unverified', phone: 'x', georgian: true }), true);
 });
 
-test('this copy of normalizeGeoPhone is identical to src/lib/otp.ts', () => {
+test('this copy of normalizeGeoPhone is identical to src/lib/geoPhone.ts (re-exported by otp.ts)', () => {
   // From the declaration's opening brace to the first line that is just "}".
   const body = (s: string, decl: string) => {
     const fn = s.slice(s.indexOf(decl));
     return fn.slice(fn.indexOf('{'), fn.indexOf('\n}\n') + 2).replace(/\s+/g, ' ');
   };
-  const src = readFileSync(join(ROOT, 'src', 'lib', 'otp.ts'), 'utf8');
+  const src = readFileSync(join(ROOT, 'src', 'lib', 'geoPhone.ts'), 'utf8');
   const here = readFileSync(join(ROOT, 'tests', 'frontend', 'bookingEligibility.test.ts'), 'utf8');
   const copy = body(here, 'function normalizeGeoPhone(input');
   assert.ok(copy.includes('return /^995'), copy);
@@ -78,4 +78,15 @@ test('the server code the widget translates is still the one bog-payment returns
   assert.match(handler, /jsonErr\('PHONE_NOT_VERIFIED', 403\)/);
   const page = readFileSync(join(ROOT, 'src', 'pages', 'property', 'page.tsx'), 'utf8');
   assert.match(page, /'PHONE_NOT_VERIFIED'/);
+});
+
+test('phase 3: an email-method account with an international number is eligible, card only', () => {
+  assert.deepEqual(eligibilityFor(true, { phone: '+447911123456', phone_verified: false, verification_method: 'email' }, normalizeGeoPhone),
+    { status: 'eligible', identity: 'email' });
+  assert.deepEqual(eligibilityFor(true, { phone: '995555123456', phone_verified: true, verification_method: 'sms' }, normalizeGeoPhone),
+    { status: 'eligible', identity: 'sms' });
+  // the email method never makes a Georgian or a bare number eligible
+  for (const phone of ['+995555123456', '447911123456']) {
+    assert.equal(eligibilityFor(true, { phone, phone_verified: false, verification_method: 'email' }, normalizeGeoPhone).status, 'phone_unverified', phone);
+  }
 });

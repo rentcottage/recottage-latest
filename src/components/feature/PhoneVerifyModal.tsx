@@ -1,5 +1,8 @@
 import { useState, useEffect } from 'react';
-import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone, isPhoneTakenError } from '../../lib/otp';
+import { sendPhoneOtp, verifyPhoneOtp, normalizeGeoPhone, formatGeoPhone, isPhoneTakenError, setInternationalPhone } from '../../lib/otp';
+import { entryFromStored, resolvePhone, type PhoneEntry } from '../../lib/intlPhone';
+import { phoneErrorText } from '../../lib/phoneMessages';
+import PhoneInput from '../ui/PhoneInput';
 import { useT } from '../../i18n';
 
 interface Props {
@@ -10,15 +13,21 @@ interface Props {
   initialPhone?: string;
   title?: string;
   reason?: string;
-  onVerified: (normalizedPhone: string) => void;
+  /**
+   * `phone` is what is now on the profile: '995…' after an SMS check, or E.164
+   * ('+44…') for an international number confirmed by email (`method`).
+   */
+  onVerified: (phone: string, method: 'sms' | 'email') => void;
   /** If omitted, the modal cannot be dismissed (used as a hard gate). */
   onClose?: () => void;
 }
 
 /**
- * Reusable SMS phone-verification modal. Sends a code via the phone-otp Edge
- * Function, collects it, and on success the function sets phone_verified=true
- * for `userId`. Calls onVerified(normalizedPhone) when done.
+ * Reusable phone-verification modal. A Georgian number gets an SMS code via
+ * the phone-otp Edge Function, which on success sets phone_verified=true for
+ * `userId`. Any other country's number (phase 3) is saved through
+ * set-international and confirmed by the account's email: no code. Calls
+ * onVerified(phone, method) when done.
  */
 export default function PhoneVerifyModal({
   open,
@@ -32,7 +41,7 @@ export default function PhoneVerifyModal({
   const { t, plural } = useT();
   const displayTitle = title ?? t('account.phoneVerifyModal.defaultTitle');
   const [step, setStep] = useState<'phone' | 'code'>('phone');
-  const [phone, setPhone] = useState(initialPhone);
+  const [phone, setPhone] = useState<PhoneEntry>(() => entryFromStored(initialPhone));
   const [sentTo, setSentTo] = useState('');
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
@@ -43,7 +52,7 @@ export default function PhoneVerifyModal({
   useEffect(() => {
     if (open) {
       setStep('phone');
-      setPhone(initialPhone);
+      setPhone(entryFromStored(initialPhone));
       setSentTo('');
       setCode('');
       setError('');
@@ -60,12 +69,10 @@ export default function PhoneVerifyModal({
 
   if (!open) return null;
 
-  const doSend = async (target: string): Promise<void> => {
-    const normalized = normalizeGeoPhone(target);
-    if (!normalized) {
-      setError(t('account.phoneVerifyModal.validPhoneError'));
-      return;
-    }
+  // Georgia picked, or a +995 number typed under any country → the SMS path.
+  const international = phone.country !== 'GE' && !/^(\+|00)\s*\(?995/.test(phone.national.trim());
+
+  const doSend = async (normalized: string): Promise<void> => {
     setLoading(true);
     setError('');
     try {
@@ -83,13 +90,28 @@ export default function PhoneVerifyModal({
     }
   };
 
-  const handleSend = (e: React.FormEvent) => {
+  const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    void doSend(phone);
+    setError('');
+    setLoading(true);
+    let r;
+    try { r = await resolvePhone(phone); } finally { setLoading(false); }
+    if (!r.ok) { setError(phoneErrorText(r.code, t)); return; }
+    if (r.kind === 'georgian') { void doSend(r.value); return; }
+    // International: no SMS can reach it — the account's email is the proof.
+    setLoading(true);
+    try {
+      const saved = await setInternationalPhone(r.value);
+      if (!saved.ok) { setError(phoneErrorText(saved.code, t)); return; }
+      window.dispatchEvent(new CustomEvent('rc:phone-verified'));
+      onVerified(saved.phone, 'email');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleResend = () => {
-    if (resendIn > 0) return;
+    if (resendIn > 0 || !normalizeGeoPhone(sentTo)) return;
     void doSend(sentTo);
   };
 
@@ -111,7 +133,7 @@ export default function PhoneVerifyModal({
       // Lets any page that shows booking eligibility refresh it, whichever
       // modal did the verifying (e.g. ProfileCompletionGate's, on a listing).
       window.dispatchEvent(new CustomEvent('rc:phone-verified'));
-      onVerified(sentTo);
+      onVerified(sentTo, 'sms');
     } finally {
       setLoading(false);
     }
@@ -157,27 +179,25 @@ export default function PhoneVerifyModal({
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 {t('account.phoneVerifyModal.phoneNumber')} <span className="text-red-500">*</span>
               </label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
-                  <i className="ri-phone-line text-gray-400 text-sm"></i>
-                </div>
-                <input
-                  type="tel"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder={t('account.phoneVerifyModal.phonePlaceholder')}
-                  autoFocus
-                  className="w-full pl-9 pr-3 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500 focus:border-transparent text-sm"
-                />
-              </div>
-              <p className="text-xs text-gray-400 mt-1">{t('account.phoneVerifyModal.weWillTextCode')}</p>
+              <PhoneInput
+                value={phone}
+                onChange={setPhone}
+                autoFocus
+                fieldClassName="w-full px-3 py-3 border border-gray-300 rounded-lg focus-within:ring-2 focus:ring-2 focus-within:ring-red-500 focus:ring-red-500 focus:border-transparent text-sm"
+              />
+              <p className="text-xs text-gray-400 mt-1">
+                {international ? t('account.intlPhone.modalNote') : t('account.phoneVerifyModal.weWillTextCode')}
+              </p>
+              {international && <p className="text-xs text-gray-500 mt-1">{t('account.intlPhone.cardOnlyNote')}</p>}
             </div>
             <button
               type="submit"
               disabled={loading}
               className="w-full bg-red-500 text-white py-3 rounded-lg font-medium hover:bg-red-600 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
             >
-              {loading ? t('account.phoneVerifyModal.sendingEllipsis') : t('account.phoneVerifyModal.sendCode')}
+              {international
+                ? (loading ? t('account.intlPhone.savingEllipsis') : t('account.intlPhone.saveNumber'))
+                : (loading ? t('account.phoneVerifyModal.sendingEllipsis') : t('account.phoneVerifyModal.sendCode'))}
             </button>
           </form>
         ) : (
