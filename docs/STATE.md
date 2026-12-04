@@ -1096,7 +1096,9 @@ imported nowhere (dead code), left alone.
   property and says why; on a pay-at-property-only listing it explains and
   offers contact instead of Book. `EMAIL_METHOD_CARD_ONLY` handled.
   `ProfileCompletionGate` accepts email-method numbers.
-- Not done here: host badge, `BookingCard` tel link (§1j list).
+- 2026-12-05 (`f6b9774`): picker also on become-host and corporate (default +995, any country, E.164; server check §1k "Contact phones" is live). Host bookings list shows a "Verified by SMS / by email" badge from `bookings.guest_verification_method` (no contact details). Guest `BookingCard` host link uses `_shared/telLink.ts`; no link when unreadable. Picker number field has an aria-label; placeholder = sample number of the picked country.
+- Keyboard check (Playwright, local): Tab reaches the picker ("Country code"), then the number field ("Phone number"); placeholder and validation follow the country. Changing the country by keyboard could NOT be automated: headless Chromium on macOS can't drive the native select menu — owner to confirm by hand.
+- Left as is: admin `ExperienceBookingsPanel` builds `tel:` by hand; existing `host_phone` rows not backfilled to E.164.
 - become-host and corporate forms: unchanged, and **nothing stops a
   non-Georgian** — no phone validation client- or server-side; only admin
   approval gates them.
