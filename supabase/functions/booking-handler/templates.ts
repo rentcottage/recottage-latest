@@ -60,13 +60,19 @@ export function bookingTable(rows: [string, string][], highlight?: string) {
   return `<table style="width:100%;border-collapse:collapse;margin:24px 0;font-size:14px">${rows.map(([label, value], i) => `<tr style="background:${i % 2 === 0 ? '#f9fafb' : '#fff'}"><td style="padding:12px 16px;font-weight:600;border:1px solid #e5e7eb;color:#374151;width:38%">${label}</td><td style="padding:12px 16px;border:1px solid #e5e7eb;color:#111;${highlight && label === highlight ? 'font-weight:700;font-size:15px' : ''}">${value}</td></tr>`).join('')}</table>`;
 }
 
-export function contactCard(name: string, email: string, phone: string | null | undefined): string {
+// `phone` is the escaped display text; `tel` comes from telHref() on the RAW
+// number ('tel:+<digits>' or null) — no link when the number can't be read
+// as a full international number, rather than a link that dials nobody.
+export function contactCard(name: string, email: string, phone: string | null | undefined, tel: string | null = null): string {
+  const phoneText = tel
+    ? `<a href="${tel}" style="color:#111;font-size:14px;font-weight:600;text-decoration:none">${phone}</a>`
+    : `<p style="margin:0;font-size:14px;font-weight:600;color:#111">${phone}</p>`;
   const phoneRow = phone ? `
     <div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #e5e7eb">
       <span style="font-size:18px">📞</span>
       <div>
         <p style="margin:0;font-size:11px;color:#9ca3af;text-transform:uppercase;letter-spacing:0.05em">Phone</p>
-        <a href="tel:${phone}" style="color:#111;font-size:14px;font-weight:600;text-decoration:none">${phone}</a>
+        ${phoneText}
       </div>
     </div>` : '';
   return `
@@ -287,7 +293,8 @@ export function buildCustomerContactRevealEmailHtml(
   booking: Record<string, any>,
   hostName: string,
   hostEmail: string,
-  hostPhone: string | null
+  hostPhone: string | null,
+  hostTel: string | null = null,
 ): string {
   return emailWrapper(`
     <h2 style="color:#16a34a;margin-top:0">Your host contact details are now available 🔓</h2>
@@ -301,7 +308,7 @@ export function buildCustomerContactRevealEmailHtml(
       ['Guests', String(booking.guests || '—')],
     ])}
     <p style="font-size:15px;font-weight:700;color:#111;margin:24px 0 8px">Your Host</p>
-    ${contactCard(hostName, hostEmail, hostPhone)}
+    ${contactCard(hostName, hostEmail, hostPhone, hostTel)}
     <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:8px;padding:14px;margin:20px 0;font-size:14px;color:#92400e;">
       <strong>Tip:</strong> Reach out to your host to confirm arrival time and any last-minute details.
     </div>
@@ -311,6 +318,21 @@ export function buildCustomerContactRevealEmailHtml(
   `);
 }
 
+// ─── How the guest was verified (host's reveal email) ────────────────────────
+// From bookings.guest_verification_method — the copy taken when the booking
+// was made (20261204150000). Old bookings (null) get no line.
+//   sms    Georgian number confirmed by SMS
+//   email  confirmed email address; international number NOT checked by SMS
+export const GUEST_VERIFICATION_LABELS: Record<'sms' | 'email', string> = {
+  sms: 'ტელეფონის ნომერი დადასტურებულია SMS-ით',
+  email: 'დადასტურებულია ელფოსტა; საერთაშორისო ნომერი SMS-ით არ არის შემოწმებული',
+};
+
+export function guestVerificationLine(method: string | null | undefined): string {
+  if (method !== 'sms' && method !== 'email') return '';
+  return `<p style="margin:0 0 16px;font-size:13px;color:#374151"><strong>სტუმრის ვერიფიკაცია:</strong> ${GUEST_VERIFICATION_LABELS[method]}</p>`;
+}
+
 // ─── Contact reveal email — host ─────────────────────────────────────────────
 export function buildHostContactRevealEmailHtml(
   hostFirstName: string,
@@ -318,7 +340,9 @@ export function buildHostContactRevealEmailHtml(
   booking: Record<string, any>,
   guestName: string,
   guestEmail: string,
-  guestPhone: string | null
+  guestPhone: string | null,
+  guestTel: string | null = null,
+  guestMethod: string | null = null,
 ): string {
   return emailWrapper(`
     <h2 style="color:#16a34a;margin-top:0">სტუმრის საკონტაქტო ინფორმაცია ხელმისაწვდომია 🔓</h2>
@@ -332,7 +356,8 @@ export function buildHostContactRevealEmailHtml(
       ['სტუმრების რაოდენობა', String(booking.guests || '—')],
     ])}
     <p style="font-size:15px;font-weight:700;color:#111;margin:24px 0 8px">თქვენი სტუმარი</p>
-    ${contactCard(guestName, guestEmail, guestPhone)}
+    ${contactCard(guestName, guestEmail, guestPhone, guestTel)}
+    ${guestVerificationLine(guestMethod)}
     <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:8px;padding:14px;margin:20px 0;font-size:14px;color:#92400e;">
       <strong>რჩევა:</strong> დაუკავშირდით სტუმარს ჩასვლის დროის და სპეციალური მოთხოვნების დასადასტურებლად.
     </div>

@@ -54,6 +54,7 @@ import {
 } from './templates.ts';
 import { applyPromoDiscount, findActivePromoForLocation } from '../_shared/promos.ts';
 import { applyOfferToTotal, findActiveOfferForStay } from '../_shared/hostOffers.ts';
+import { telHref } from '../_shared/telLink.ts';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -447,7 +448,12 @@ export function createHandler(deps: HandlerDeps): (req: Request) => Promise<Resp
     if (error) return 'error';
     if (!Array.isArray(claimed) || claimed.length !== 1) return 'skipped'; // someone else sent it
 
-    const { data: guestProfile } = await db.from('profiles').select('phone, first_name, last_name').eq('email', booking.user_email).maybeSingle();
+    // The guest's own row by account id — profiles.email is user-writable, so
+    // matching on it could hand the host someone else's number. Bookings made
+    // before customer_id existed fall back to the email, as before.
+    const { data: guestProfile } = booking.customer_id
+      ? await db.from('profiles').select('phone, first_name, last_name').eq('id', booking.customer_id).maybeSingle()
+      : await db.from('profiles').select('phone, first_name, last_name').eq('email', booking.user_email).maybeSingle();
     const hostName = `${pa.host_first_name || ''} ${pa.host_last_name || ''}`.trim() || 'Your Host';
     const guestName = booking.user_name || `${guestProfile?.first_name || ''} ${guestProfile?.last_name || ''}`.trim() || 'Guest';
     const b = safeRecord(booking);
@@ -455,13 +461,13 @@ export function createHandler(deps: HandlerDeps): (req: Request) => Promise<Resp
     const customerOk = await sendEmail(
       booking.user_email,
       `Your host contact details are now available – ${booking.property_title} 🔓`,
-      buildCustomerContactRevealEmailHtml(b, escapeHtml(hostName), escapeHtml(pa.host_email), pa.host_phone ? escapeHtml(pa.host_phone) : null),
+      buildCustomerContactRevealEmailHtml(b, escapeHtml(hostName), escapeHtml(pa.host_email), pa.host_phone ? escapeHtml(pa.host_phone) : null, telHref(pa.host_phone)),
       'contact_reveal_guest', String(booking.id),
     );
     const hostOk = await sendEmail(
       pa.host_email,
       `სტუმრის საკონტაქტო ინფორმაცია ხელმისაწვდომია – ${booking.property_title} 🔓`,
-      buildHostContactRevealEmailHtml(escapeHtml(pa.host_first_name || 'there'), b, escapeHtml(guestName), escapeHtml(booking.user_email), guestProfile?.phone ? escapeHtml(guestProfile.phone) : null),
+      buildHostContactRevealEmailHtml(escapeHtml(pa.host_first_name || 'there'), b, escapeHtml(guestName), escapeHtml(booking.user_email), guestProfile?.phone ? escapeHtml(guestProfile.phone) : null, telHref(guestProfile?.phone), booking.guest_verification_method ?? null),
       'contact_reveal_host', String(booking.id),
     );
 

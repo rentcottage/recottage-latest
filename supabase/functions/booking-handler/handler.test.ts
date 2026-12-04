@@ -966,3 +966,65 @@ test('T63 confirming a booking that hits the overlap constraint → 409, no conf
   assert.deepEqual([r.status, r.body], [409, { error: 'Selected dates are not available' }]);
   assert.ok(!h.emails.some((e) => /confirmed/i.test(e.subject)));
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Phase 3: tel: links, the guest found by account id, the verification label
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function revealTomorrow(setup: (h: H) => void) {
+  const h = harness();
+  setup(h);
+  await call(h, { action: 'send-contact-reveal-emails' }, cron);
+  return {
+    h,
+    toGuest: h.emails.find((e) => e.subject.startsWith('Your host contact details'))!,
+    toHost: h.emails.find((e) => e.subject.startsWith('სტუმრის საკონტაქტო'))!,
+  };
+}
+
+test('T60 tel: links carry the full +995 number, whatever shape it was stored in', async () => {
+  const { toGuest, toHost } = await revealTomorrow((h) => {
+    h.db.rows('property_applications').find((p) => p.id === 'prop-a')!.host_phone = '555 00 01 11';
+    h.db.rows('profiles').find((p) => p.id === 'u-guest-1')!.phone = '995555000222';
+  });
+  assert.ok(toGuest.html.includes('href="tel:+995555000111"'), 'host number in the guest email');
+  assert.ok(toGuest.html.includes('555 00 01 11'), 'shown as stored');
+  assert.ok(toHost.html.includes('href="tel:+995555000222"'), 'guest number in the host email');
+  assert.ok(!/href="tel:(?!\+)/.test(toGuest.html + toHost.html), 'no tel: link without +');
+});
+
+test('T61 a number that cannot be read as a full number is shown, not linked', async () => {
+  const { toGuest } = await revealTomorrow((h) => {
+    h.db.rows('property_applications').find((p) => p.id === 'prop-a')!.host_phone = '12345';
+  });
+  assert.ok(toGuest.html.includes('12345'));
+  assert.ok(!toGuest.html.includes('tel:'));
+});
+
+test('T62 the guest is found by customer_id, not by the user-writable profiles.email', async () => {
+  const { toHost } = await revealTomorrow((h) => {
+    // Someone else sets their profile email to the guest's address.
+    h.db.rows('profiles').unshift({ id: 'u-impostor', email: GUEST_1, phone: '+995599999999', first_name: 'Imp', last_name: 'Ostor' });
+  });
+  assert.ok(toHost.html.includes(GUEST_1_PHONE));
+  assert.ok(!toHost.html.includes('599999999'));
+});
+
+test('T63 host reveal email names how the guest was verified (from the booking copy); old bookings get no line', async () => {
+  const label = 'სტუმრის ვერიფიკაცია:';
+  const sms = await revealTomorrow((h) => { b(h, 'b-reveal-tomorrow').guest_verification_method = 'sms'; });
+  assert.ok(sms.toHost.html.includes(label) && sms.toHost.html.includes('SMS-ით'));
+  assert.ok(!sms.toHost.html.includes('ელფოსტა;'));
+  const email = await revealTomorrow((h) => { b(h, 'b-reveal-tomorrow').guest_verification_method = 'email'; });
+  assert.ok(email.toHost.html.includes(label) && email.toHost.html.includes('ელფოსტა') && email.toHost.html.includes('არ არის შემოწმებული'));
+  const old = await revealTomorrow(() => {});
+  assert.ok(!old.toHost.html.includes(label));
+  const junk = await revealTomorrow((h) => { b(h, 'b-reveal-tomorrow').guest_verification_method = '<b>x</b>'; });
+  assert.ok(!junk.toHost.html.includes(label) && !junk.toHost.html.includes('<b>x</b>'));
+  assert.ok(!sms.toGuest.html.includes(label), 'the guest email does not carry it');
+});
+
+test('T64 the old fallback: a booking with no customer_id still finds the guest by email', async () => {
+  const { toHost } = await revealTomorrow((h) => { b(h, 'b-reveal-tomorrow').customer_id = null; });
+  assert.ok(toHost.html.includes(GUEST_1_PHONE));
+});
