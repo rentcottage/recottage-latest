@@ -967,6 +967,17 @@ index hits 97 = 97 numbers, 93 lines, 0 non-`+995` keys, 4 duplicate groups
   force it → `profiles_email_method_not_georgian`; as the user → 42501.
 - Tests: `supabase/tests/db/verification_method_test.py` (local PG17; 9
   mutants, all caught).
+- **phone-otp deployed 10:20:16 UTC** (`6d4c47f`; index.ts `8487049d…`,
+  international.ts `a67d5824…`, both match; `verify_jwt` false kept). New
+  action `set-international`: signed-in + **confirmed email (auth.users)** +
+  not SMS-verified → full `+` non-Georgian number, libphonenumber-js
+  1.13.18 `/max` valid, stored E.164 (= `phone_key`), `verification_method =
+  'email'`; write filtered on `phone_verified = false`. +995 always refused;
+  bare numbers never guessed; uniqueness via `phone_in_use` as for SMS. SMS
+  actions unchanged. Smoke test: unauthenticated → 401 `NOT_SIGNED_IN`;
+  send/verify with a bad number → 400 as before. Backup of the previous
+  build (= `c141dc2`) was taken before deploying. Not yet exercised with a
+  real session — that happens on the frontend preview.
 
 ---
 
