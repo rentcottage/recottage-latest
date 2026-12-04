@@ -8,6 +8,10 @@
 // SECURITY MODEL
 //   create-order  identity comes ONLY from the verified session (auth.getUser,
 //                 confirmed email); body customer_id / user_email are ignored.
+//                 The booker must be SMS-verified (phone_verified) or
+//                 email-method (verification_method = 'email', non-Georgian
+//                 number) — bookingIdentity(). Email-method guests pay by
+//                 card only: anything else → 403 EMAIL_METHOD_CARD_ONLY.
 //   callback      body is never trusted: the BOG receipt is re-fetched and must
 //                 belong to this booking (stored order id / external_order_id)
 //                 and match its amount and currency before any state change.
@@ -73,6 +77,30 @@ export async function secretsEqual(provided: string, expected: string): Promise<
  * booking's amount in GEL.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+/**
+ * How the booker proved who they are, from their own profile row (read with
+ * the service role; users cannot write either column — migrations
+ * 20261203160000 and 20261204150000):
+ *   'sms'    phone_verified — a Georgian number that passed SMS. Every
+ *            payment method, as before.
+ *   'email'  verification_method = 'email': confirmed account email (checked
+ *            on the session for every booking) + a full non-Georgian number.
+ *            CARD ONLY (control 1).
+ *   null     neither → PHONE_NOT_VERIFIED, as before.
+ * 'sms' wins whenever the flag is set, so an SMS-verified account is never
+ * treated as email, and 'email' is only honoured on a stored '+' number that
+ * is not +995 (the database refuses anything else; this is the second check).
+ */
+export function bookingIdentity(profile: { phone_verified?: boolean | null; verification_method?: string | null; phone?: string | null } | null): 'sms' | 'email' | null {
+  if (!profile) return null;
+  if (profile.phone_verified === true) return 'sms';
+  if (profile.verification_method === 'email') {
+    const p = String(profile.phone ?? '').replace(/[\s().\-]/g, '');
+    if (/^\+\d{7,15}$/.test(p) && !p.startsWith('+995')) return 'email';
+  }
+  return null;
+}
+
 export function receiptMatchesBooking(receipt: Record<string, any>, booking: Record<string, any>, bogOrderId: string, requirePaidAmount: boolean): boolean {
   const stored = booking.payment_transaction_id ? String(booking.payment_transaction_id) : '';
   const receiptOrderId = receipt.order_id != null ? String(receipt.order_id) : '';
@@ -539,6 +567,8 @@ const LIMIT_RESPONSES: Record<string, number> = {
   BOOKING_RATE_LIMITED: 429,
   BOOKING_PAUSED: 429,
   UNPAID_LIMIT: 409,
+  // Backstop in the bookings trigger (20261204150000); create-order refuses first.
+  EMAIL_METHOD_CARD_ONLY: 403,
 };
 
 function bookingLimitResponse(err: any): Response | null {
@@ -817,13 +847,17 @@ return async (req: Request) => {
       return jsonErr('You must be signed in with a verified phone number to book.', 403);
     }
     const testHatch = testHatchSkipsLimits(String(customer_id), Deno.env.get('BOOKING_LIMITS_TEST_HATCH_ACCOUNTS'));  // TEST HATCH
+    // 'sms' or 'email' (phase 3) — see bookingIdentity(). The TEST HATCH never
+    // changes this, nor the card-only rule below.
+    let identity: 'sms' | 'email' | null = null;
     {
       const { data: renter } = await supabase
         .from('profiles')
-        .select('phone_verified')
+        .select('phone_verified, verification_method, phone')
         .eq('id', String(customer_id))
         .maybeSingle();
-      if (!renter?.phone_verified) {
+      identity = bookingIdentity(renter ?? null);
+      if (!identity) {
         return jsonErr('PHONE_NOT_VERIFIED', 403);
       }
     }
@@ -915,6 +949,13 @@ return async (req: Request) => {
     }
 
     const chosenMethod = String(payment_method ?? 'pay_now');
+
+    // ── Control 1: email-method guests pay by card, nothing else ─────────────
+    // Before the property's own rule, so a pay-at-property-only listing tells
+    // an email-method guest why, instead of "only accepts pay-at-property".
+    if (identity === 'email' && chosenMethod !== 'pay_now') {
+      return jsonErr('EMAIL_METHOD_CARD_ONLY', 403);
+    }
 
     // Reject if the property doesn't accept the chosen payment method.
     if (property_id) {

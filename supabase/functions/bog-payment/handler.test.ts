@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BOG_TERMINAL_FAILURE_STATUSES, createHandler, receiptMatchesBooking, secretsEqual, type AuthUser } from './handler.ts';
+import { BOG_TERMINAL_FAILURE_STATUSES, bookingIdentity, createHandler, receiptMatchesBooking, secretsEqual, type AuthUser } from './handler.ts';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>;
@@ -209,6 +209,7 @@ const GUEST_NAME = 'Private Guest';
 const HOST_EMAIL = 'host.private@example.test';
 const CUSTOMER_ID = 'cust-1111-4111-8111-111111111111';
 const TESTER_ID = '7e57e57e-0000-4000-8000-00000000abcd'; // a real-uuid account, for the TEST HATCH
+const EMAIL_ID = 'e3a11e3a-0000-4000-8000-0000000e3a11';  // phase 3: email-method guest, +44 number
 const PROP = '22222222-2222-4222-8222-222222222222';
 const PROP_PAP = '33333333-3333-4333-8333-333333333333';
 
@@ -218,6 +219,12 @@ function tables(): Record<string, Row[]> {
       { id: CUSTOMER_ID, phone_verified: true },
       { id: 'cust-unverified', phone_verified: false },
       { id: TESTER_ID, phone_verified: true },
+      { id: EMAIL_ID, phone_verified: false, verification_method: 'email', phone: '+447911123456' },
+      // Rows the database refuses (constraints of 20261204150000); bog-payment must not honour them either.
+      { id: 'cust-email-ge', phone_verified: false, verification_method: 'email', phone: '+995555123456' },
+      { id: 'cust-email-bare', phone_verified: false, verification_method: 'email', phone: '447911123456' },
+      { id: 'cust-email-nophone', phone_verified: false, verification_method: 'email', phone: null },
+      { id: 'cust-sms-says-email', phone_verified: true, verification_method: 'email', phone: '+995555777888' },
     ],
     property_applications: [
       { id: PROP, title: 'Alpha Cottage', location: 'Batumi', price_per_night: 100, pricing_type: 'per_night', guest_pricing_tiers: null, accepted_payment_methods: 'both', booking_approval_mode: 'manual_24h', host_email: HOST_EMAIL, host_first_name: 'Nino' },
@@ -242,6 +249,12 @@ const USERS: Record<string, AuthUser> = {
   'tok-unconfirmed': { id: CUSTOMER_ID, email: GUEST_EMAIL, emailConfirmed: false },
   'tok-no-email': { id: CUSTOMER_ID, email: null, emailConfirmed: true },
   'tok-tester': { id: TESTER_ID, email: 'tester@example.test', emailConfirmed: true },
+  'tok-email': { id: EMAIL_ID, email: 'visitor@example.test', emailConfirmed: true },
+  'tok-email-unconfirmed': { id: EMAIL_ID, email: 'visitor@example.test', emailConfirmed: false },
+  'tok-email-ge': { id: 'cust-email-ge', email: 'ge@example.test', emailConfirmed: true },
+  'tok-email-bare': { id: 'cust-email-bare', email: 'bare@example.test', emailConfirmed: true },
+  'tok-email-nophone': { id: 'cust-email-nophone', email: 'np@example.test', emailConfirmed: true },
+  'tok-sms-says-email': { id: 'cust-sms-says-email', email: 'sms@example.test', emailConfirmed: true },
 };
 const SESSION = { Authorization: 'Bearer tok-guest' };
 
@@ -1255,4 +1268,94 @@ test('TEST HATCH ignores body fields and junk in the secret', async () => {
   const r = await createOrder(h, orderBody({ test_hatch: true, p_test_hatch_skip_limits: true, role: 'admin' }));
   assert.equal(r.status, 200);
   assert.equal(h.db.rpcCalls[0].args.p_test_hatch_skip_limits, false);
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Phase 3: email-method guests (verification_method = 'email') — control 1
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const EMAIL_GUEST = { Authorization: 'Bearer tok-email' };
+const PAP_ON_PROP = { payment_method: 'pay_at_property' };
+const PAP_ONLY = { payment_method: 'pay_at_property', property_id: PROP_PAP, property_title: 'Beta House', total_price: 240 };
+
+test('IDENTITY bookingIdentity: sms whenever the flag is set; email only on a stored + non-Georgian number', () => {
+  assert.equal(bookingIdentity(null), null);
+  assert.equal(bookingIdentity({ phone_verified: false }), null);
+  assert.equal(bookingIdentity({ phone_verified: true }), 'sms');
+  assert.equal(bookingIdentity({ phone_verified: true, verification_method: 'email', phone: '+447911123456' }), 'sms');
+  assert.equal(bookingIdentity({ phone_verified: false, verification_method: 'email', phone: '+447911123456' }), 'email');
+  assert.equal(bookingIdentity({ phone_verified: false, verification_method: 'email', phone: '+44 7911 123456' }), 'email');
+  for (const phone of ['+995555123456', '+995 555 12 34 56', '995555123456', '555123456', '447911123456', '', null, '+44', '+44 7911 12345678901234']) {
+    assert.equal(bookingIdentity({ phone_verified: false, verification_method: 'email', phone }), null, String(phone));
+  }
+  assert.equal(bookingIdentity({ phone_verified: false, verification_method: 'sms', phone: '+995555123456' }), null, "'sms' without the flag is not honoured");
+  assert.equal(bookingIdentity({ phone_verified: false, verification_method: 'EMAIL', phone: '+447911123456' }), null);
+});
+
+test('EMAIL-METHOD card booking → 200, BOG order, same limits path as everyone', async () => {
+  const h = harness();
+  const r = await createOrder(h, orderBody(), EMAIL_GUEST);
+  assert.equal(r.status, 200);
+  assert.equal(h.net.orderCreates().length, 1);
+  const b = h.db.rows('bookings')[0];
+  assert.deepEqual([b.customer_id, b.payment_method, b.status], [EMAIL_ID, 'pay_now', 'pending_payment']);
+  assert.equal(h.db.rpcCalls[0].name, 'create_booking_checked');
+});
+
+test('EMAIL-METHOD pay at property (or anything but card) → 403 EMAIL_METHOD_CARD_ONLY; nothing written, no BOG call, no email', async () => {
+  for (const extra of [PAP_ON_PROP, PAP_ONLY, { payment_method: 'cash' }, { payment_method: '' }, { payment_method: 'PAY_NOW' }]) {
+    const h = harness();
+    const r = await createOrder(h, orderBody(extra), EMAIL_GUEST);
+    assert.deepEqual([r.status, r.body], [403, { error: 'EMAIL_METHOD_CARD_ONLY' }], JSON.stringify(extra));
+    assert.equal(h.db.rows('bookings').length, 0);
+    assert.equal(h.db.rpcCalls.length, 0);
+    assert.equal(h.net.bogCalls().length, 0);
+    assert.equal(h.net.emails().length, 0);
+  }
+});
+
+test('EMAIL-METHOD the TEST HATCH does not lift card-only, nor does an agency', async () => {
+  const h = harness({ BOOKING_LIMITS_TEST_HATCH_ACCOUNTS: EMAIL_ID });
+  assert.deepEqual((await createOrder(h, orderBody(PAP_ON_PROP), EMAIL_GUEST)).body, { error: 'EMAIL_METHOD_CARD_ONLY' });
+  assert.deepEqual((await createOrder(h, orderBody({ ...PAP_ON_PROP, corporate_id: 'corp-approved' }), EMAIL_GUEST)).body, { error: 'EMAIL_METHOD_CARD_ONLY' });
+  assert.equal(h.db.rows('bookings').length, 0);
+});
+
+test('EMAIL-METHOD needs a confirmed email on the session (401 before anything else)', async () => {
+  const h = harness();
+  const r = await createOrder(h, orderBody(), { Authorization: 'Bearer tok-email-unconfirmed' });
+  assert.equal(r.status, 401);
+  assert.equal(h.db.rows('bookings').length, 0);
+});
+
+test('a +995 number never takes the email path: an email-method row on a Georgian (or bare) number → PHONE_NOT_VERIFIED', async () => {
+  for (const tok of ['tok-email-ge', 'tok-email-bare', 'tok-email-nophone']) {
+    const h = harness();
+    for (const extra of [{}, PAP_ON_PROP]) {
+      const r = await createOrder(h, orderBody(extra), { Authorization: `Bearer ${tok}` });
+      assert.deepEqual([r.status, r.body], [403, { error: 'PHONE_NOT_VERIFIED' }], tok);
+    }
+    assert.equal(h.db.rows('bookings').length, 0);
+  }
+});
+
+test('an SMS-verified account is never treated as email: even with method "email" on its row, pay at property works', async () => {
+  const h = harness();
+  const r = await createOrder(h, orderBody(PAP_ON_PROP), { Authorization: 'Bearer tok-sms-says-email' });
+  assert.equal(r.status, 200);
+  assert.equal(h.db.rows('bookings')[0].payment_method, 'pay_at_property');
+});
+
+test('SMS guests unchanged: pay at property still allowed', async () => {
+  const h = harness();
+  assert.equal((await createOrder(h, orderBody(PAP_ON_PROP))).status, 200);
+  assert.equal((await createOrder(harness(), orderBody(PAP_ONLY))).status, 200);
+});
+
+test('the database backstop (bookings trigger) maps to the same 403 EMAIL_METHOD_CARD_ONLY', async () => {
+  const h = harness();
+  h.db.limitError = { message: 'EMAIL_METHOD_CARD_ONLY', code: 'P0001', details: null };
+  const r = await createOrder(h, orderBody(), EMAIL_GUEST);
+  assert.deepEqual([r.status, r.body], [403, { error: 'EMAIL_METHOD_CARD_ONLY' }]);
+  assert.equal(h.net.bogCalls().length, 0);
 });
