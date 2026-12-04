@@ -33,12 +33,24 @@ interface BlockedEmail {
   blocked_reason: string | null;
   blocked_at: string;
   source: string;
+  kind?: 'admin_ban' | 'admin_cleanup' | 'bounce';
 }
+
+// Ban or cleanup — the admin must choose; there is no default.
+// (supabase/functions/admin-user-management/deletion.ts)
+type DeletionMode = 'ban' | 'cleanup';
 
 interface DeleteModalState {
   user: UserRecord;
   reason: string;
+  mode: DeletionMode | null;
 }
+
+const KIND_BADGE: Record<string, { key: string; cls: string }> = {
+  admin_ban: { key: 'admin.userManagement.kindAdminBan', cls: 'bg-red-100 text-red-700' },
+  admin_cleanup: { key: 'admin.userManagement.kindAdminCleanup', cls: 'bg-gray-100 text-gray-600' },
+  bounce: { key: 'admin.userManagement.kindBounce', cls: 'bg-amber-50 text-amber-700' },
+};
 
 function formatDate(str: string | null) {
   if (!str) return '—';
@@ -114,6 +126,10 @@ export default function UserManagementPanel() {
 
   const handleDeleteUser = async () => {
     if (!deleteModal) return;
+    if (!deleteModal.mode) {
+      showToast(t('admin.userManagement.deleteModeRequired'), 'error');
+      return;
+    }
     setActionLoading(deleteModal.user.id);
     try {
       const res = await fetch(USER_MGMT_URL, {
@@ -123,7 +139,8 @@ export default function UserManagementPanel() {
           action: 'delete-user',
           userId: deleteModal.user.id,
           email: deleteModal.user.email,
-          reason: deleteModal.reason.trim() || 'Deleted by admin',
+          reason: deleteModal.reason.trim(),
+          mode: deleteModal.mode,
         }),
       });
       const data = await res.json();
@@ -362,7 +379,7 @@ export default function UserManagementPanel() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteModal({ user: u, reason: '' })}
+                          onClick={() => setDeleteModal({ user: u, reason: '', mode: null })}
                           className="flex items-center gap-1.5 px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap transition-colors"
                         >
                           <i className="ri-delete-bin-line text-xs"></i>
@@ -465,13 +482,12 @@ export default function UserManagementPanel() {
                         </p>
                       </td>
                       <td className="px-4 py-3">
-                        <span className={`text-xs font-semibold px-2 py-1 rounded-full ${
-                          b.source === 'deleted_from_supabase'
-                            ? 'bg-red-100 text-red-700'
-                            : 'bg-gray-100 text-gray-600'
-                        }`}>
-                          {b.source === 'deleted_from_supabase' ? t('admin.userManagement.userDeletedSource') : b.source}
-                        </span>
+                        {b.kind && KIND_BADGE[b.kind] ? (
+                          <span className={`text-xs font-semibold px-2 py-1 rounded-full whitespace-nowrap ${KIND_BADGE[b.kind].cls}`}>
+                            {t(KIND_BADGE[b.kind].key)}
+                          </span>
+                        ) : null}
+                        <p className="text-[11px] text-gray-400 mt-1">{b.source}</p>
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
                         <span className="text-xs text-gray-500">{formatDateTime(b.blocked_at)}</span>
@@ -533,6 +549,36 @@ export default function UserManagementPanel() {
                 {t('admin.userManagement.deleteWarningBody')}
               </p>
 
+              <div className="space-y-2 mb-5" role="radiogroup">
+                {(['ban', 'cleanup'] as const).map((m) => (
+                  <label
+                    key={m}
+                    className={`flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition-colors ${
+                      deleteModal.mode === m
+                        ? (m === 'ban' ? 'border-red-400 bg-red-50' : 'border-gray-500 bg-gray-50')
+                        : 'border-line hover:bg-gray-50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="deletion-mode"
+                      value={m}
+                      checked={deleteModal.mode === m}
+                      onChange={() => setDeleteModal((prev) => prev ? { ...prev, mode: m } : null)}
+                      className="mt-1"
+                    />
+                    <span>
+                      <span className="block text-sm font-semibold text-gray-900">
+                        {t(m === 'ban' ? 'admin.userManagement.deleteModeBan' : 'admin.userManagement.deleteModeCleanup')}
+                      </span>
+                      <span className="block text-xs text-gray-500 mt-0.5">
+                        {t(m === 'ban' ? 'admin.userManagement.deleteModeBanHint' : 'admin.userManagement.deleteModeCleanupHint')}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+
               <div>
                 <label className="text-xs font-semibold text-gray-500 uppercase tracking-wide block mb-2">
                   {t('admin.userManagement.reasonForDeletionLabel')}
@@ -558,7 +604,7 @@ export default function UserManagementPanel() {
               </button>
               <button
                 onClick={handleDeleteUser}
-                disabled={!!actionLoading}
+                disabled={!!actionLoading || !deleteModal.mode}
                 className="flex items-center gap-2 px-5 py-2 bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white text-sm font-semibold rounded-xl cursor-pointer whitespace-nowrap transition-colors"
               >
                 {actionLoading === deleteModal.user.id ? (
@@ -568,7 +614,9 @@ export default function UserManagementPanel() {
                 ) : (
                   <i className="ri-delete-bin-line text-sm"></i>
                 )}
-                {t('admin.userManagement.deleteAndBlockEmail')}
+                {deleteModal.mode === 'cleanup'
+                  ? t('admin.userManagement.deleteCleanupButton')
+                  : t('admin.userManagement.deleteAndBlockEmail')}
               </button>
             </div>
           </div>

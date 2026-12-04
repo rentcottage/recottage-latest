@@ -24,6 +24,7 @@ os.environ.setdefault('RC_TEST_DB', 'rc_booking_limits_test')
 import concurrency_test as ct  # noqa: E402  (shared psql + barrier helpers)
 
 LIMITS = os.environ.get('RC_LIMITS_MIGRATION') or os.path.join(ct.ROOT, 'supabase', 'migrations', '20261204120000_booking_abuse_limits.sql')
+CLEANUP = os.environ.get('RC_CLEANUP_MIGRATION') or os.path.join(ct.ROOT, 'supabase', 'migrations', '20261204130000_blocked_emails_cleanup_kind.sql')
 ct.MIGRATIONS = [
     os.path.join(ct.ROOT, 'supabase', 'migrations', '20260917160000_booking_no_overlap.sql'),
     LIMITS,
@@ -112,6 +113,7 @@ SEED = {  # blocked_emails rows that exist BEFORE the migration, like production
     'ban1@example.test': ('Deleted by admin', 'deleted_from_supabase'),
     'ban2@example.test': ('Blocked by admin', 'manual_block'),
     'cleanup@example.test': ('unconfirmed', 'deleted_from_supabase'),
+    'cleanup.old@example.test': ('unconfirmed', 'deleted_from_supabase'),
     'bounce@example.test': ('Permanent bounce: {"statusCode":422}', 'application_submitted_host/abc'),
 }
 
@@ -124,7 +126,7 @@ def seed_blocklist():
 def t_backfill():
     print('blocked_emails kind backfill + trigger')
     kinds = dict(l.split('|') for l in q("select email || '|' || kind from public.blocked_emails where email like '%@example.test' order by 1").splitlines())
-    check(kinds == {'ban1@example.test': 'admin_ban', 'ban2@example.test': 'admin_ban', 'cleanup@example.test': 'admin_cleanup', 'bounce@example.test': 'bounce'},
+    check(kinds == {'ban1@example.test': 'admin_ban', 'ban2@example.test': 'admin_ban', 'cleanup@example.test': 'admin_cleanup', 'cleanup.old@example.test': 'admin_cleanup', 'bounce@example.test': 'bounce'},
           f'backfill: 2 admin bans, 1 cleanup, 1 bounce ({kinds})')
     for e, want in (('ban1@example.test', 'ACCOUNT_BLOCKED'), ('ban2@example.test', 'ACCOUNT_BLOCKED')):
         check(refused(create(acct(True), email=e), want), f'{e}: admin ban blocks booking')
@@ -140,8 +142,29 @@ def t_backfill():
     check(q("select kind from public.blocked_emails where email = 'cleanup@example.test'") == 'admin_ban', 'a new admin delete promotes a cleanup row to admin_ban')
     q(up.format(e='fresh.bounce@example.test', r='Permanent bounce', s='host_broadcast/1'))
     check(q("select kind from public.blocked_emails where email = 'fresh.bounce@example.test'") == 'bounce', 'a new bounce row is kind bounce')
-    p = run("insert into public.blocked_emails (email, kind) values ('bad.kind@example.test', 'whatever')", check=False)
-    check(p.returncode != 0, 'an unknown kind is rejected')
+    q("insert into public.blocked_emails (email, kind, source) values ('sent.kind@example.test', 'admin_cleanup', 'manual_block')")
+    check(q("select kind from public.blocked_emails where email = 'sent.kind@example.test'") == 'admin_ban', 'kind is derived from source; a kind sent by the writer is ignored')
+
+
+def t_cleanup_kind():
+    print('ban vs cleanup deletions (20261204130000)')
+    check(q("select source from public.blocked_emails where email = 'cleanup.old@example.test'") == 'deleted_cleanup',
+          'the backfilled cleanup row gets source deleted_cleanup')
+    up = "insert into public.blocked_emails (email, blocked_reason, source, blocked_at) values ('{e}', '{r}', '{s}', now()) on conflict (email) do update set blocked_reason = excluded.blocked_reason, source = excluded.source, blocked_at = excluded.blocked_at"
+    q(up.format(e='tidy@example.test', r='duplicate account', s='deleted_cleanup'))
+    check(q("select kind from public.blocked_emails where email = 'tidy@example.test'") == 'admin_cleanup', 'a cleanup deletion is recorded as admin_cleanup')
+    check(ok(create(acct(True), email='tidy@example.test')), '…and does not block booking')
+    q(up.format(e='tidy@example.test', r='fraud', s='deleted_from_supabase'))
+    check(q("select kind from public.blocked_emails where email = 'tidy@example.test'") == 'admin_ban', 'a later ban deletion turns it into a ban')
+    check(refused(create(acct(True), email='tidy@example.test'), 'ACCOUNT_BLOCKED'), '…which blocks booking')
+    q(up.format(e='tidy@example.test', r='oops', s='deleted_cleanup'))
+    row = q("select kind || '|' || source || '|' || blocked_reason from public.blocked_emails where email = 'tidy@example.test'")
+    check(row == 'admin_ban|deleted_from_supabase|fraud', f'a cleanup never lifts or rewrites a ban ({row})')
+    q(up.format(e='mailfail@example.test', r='Permanent bounce', s='booking_confirmation/1'))
+    q(up.format(e='mailfail@example.test', r='test account', s='deleted_cleanup'))
+    check(q("select kind from public.blocked_emails where email = 'mailfail@example.test'") == 'admin_cleanup', 'a cleanup over a bounce row records the cleanup')
+    q(up.format(e='mailfail@example.test', r='Permanent bounce again', s='host_broadcast/2'))
+    check(q("select kind || '|' || blocked_reason from public.blocked_emails where email = 'mailfail@example.test'") == 'admin_cleanup|test account', 'a bounce does not rewrite a cleanup row')
 
 
 def t_blocklist():
@@ -348,7 +371,8 @@ def t_rerun():
     print('re-run')
     try:
         ct.run_file(LIMITS)
-        check(True, 'migration applies a second time without error')
+        ct.run_file(CLEANUP)
+        check(True, 'both migrations apply a second time without error')
     except RuntimeError as e:
         check(False, f'migration re-run failed: {e}')
     check(q("select count(*) from pg_proc where proname = 'create_booking_checked'") == '1', 'exactly one create_booking_checked exists')
@@ -361,7 +385,8 @@ def main():
     ct.setup()
     seed_blocklist()                    # …seed blocklist rows like production's…
     ct.run_file(LIMITS)                 # …then apply it, so the backfill is tested
-    for t in (t_backfill, t_blocklist, t_account_rate, t_ip_rate, t_abandoned, t_unpaid, t_hatch, t_order, t_privileges, t_races, t_rerun):
+    ct.run_file(CLEANUP)
+    for t in (t_backfill, t_cleanup_kind, t_blocklist, t_account_rate, t_ip_rate, t_abandoned, t_unpaid, t_hatch, t_order, t_privileges, t_races, t_rerun):
         try:
             t()
         except Exception as e:  # noqa: BLE001

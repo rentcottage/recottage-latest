@@ -1,5 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { gate } from './gate.ts';
+import { parseDeletionMode, deletionRecord, MODE_REQUIRED_ERROR } from './deletion.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -101,13 +102,17 @@ Deno.serve(async (req: Request) => {
 
   // ── Delete user + block email ──────────────────────────────────────────────
   if (action === 'delete-user') {
-    const { userId, email, reason } = body as {
+    const { userId, email, reason, mode: rawMode } = body as {
       userId?: string;
       email?: string;
       reason?: string;
+      mode?: unknown;
     };
 
     if (!userId || !email) return jsonErr('Missing userId or email');
+    // Ban or cleanup — no default, so a deletion is never a ban by accident.
+    const mode = parseDeletionMode(rawMode);
+    if (!mode) return jsonErr(MODE_REQUIRED_ERROR);
 
     // 1. Delete from Supabase Auth (service role required)
     const { error: deleteErr } = await supabase.auth.admin.deleteUser(userId);
@@ -119,14 +124,11 @@ Deno.serve(async (req: Request) => {
     // 2. Delete profile row
     await supabase.from('profiles').delete().eq('id', userId);
 
-    // 3. Insert into blocked_emails (upsert to avoid duplicate key error)
+    // 3. Record the deletion in blocked_emails. Ban → blocks booking and
+    // sign-up; cleanup → recorded, blocks nothing, never lifts a ban (the
+    // trigger blocked_emails_kind enforces both).
     const { error: blockErr } = await supabase.from('blocked_emails').upsert(
-      {
-        email: email.toLowerCase().trim(),
-        blocked_reason: reason?.trim() || 'Deleted by admin',
-        source: 'deleted_from_supabase',
-        blocked_at: new Date().toISOString(),
-      },
+      deletionRecord(mode, email, reason),
       { onConflict: 'email' }
     );
 
@@ -136,7 +138,7 @@ Deno.serve(async (req: Request) => {
       return jsonOk({ success: true, blocked: false, warning: 'User deleted but email blocking failed' });
     }
 
-    return jsonOk({ success: true, blocked: true });
+    return jsonOk({ success: true, blocked: mode === 'ban', mode });
   }
 
   // ── Block email only (without deleting user) ──────────────────────────────
@@ -188,10 +190,12 @@ Deno.serve(async (req: Request) => {
     const { email } = body as { email?: string };
     if (!email) return jsonErr('Missing email');
 
+    // Only an admin ban stops sign-up; cleanup and bounce rows do not.
     const { data } = await supabase
       .from('blocked_emails')
       .select('email, blocked_reason')
       .eq('email', email.toLowerCase().trim())
+      .eq('kind', 'admin_ban')
       .maybeSingle();
 
     return jsonOk({ blocked: !!data, reason: data?.blocked_reason ?? null });
