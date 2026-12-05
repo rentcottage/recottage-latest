@@ -1073,7 +1073,16 @@ Cleared phone, `phone_verified` and `verification_method` on the second account 
 Guarded SQL (aborts unless still verified on the keeper's number). After: 0 shared verified numbers, 40 verified profiles.
 
 ### Contact phones on become-host / corporate validated at the source — deployed 2026-12-04 19:00 UTC
-`_shared/contactPhone.ts`: Georgian shapes → `+995`+9 digits; other countries via phone-otp's `classifyInternational` (foreign hosts welcome); anything else 400 `INVALID_PHONE` / `MISSING_PHONE`. Stored as E.164 (host_phone used to be stored as typed, 7 formats; it also went unescaped into the admin email). property-application-handler `6e9b7ba9…`, corporate-application-handler `ac533a3c…`, contactPhone.ts `823d050e…` verified by hash; previous builds = repo HEAD before (`bb9f9fa9…`, `68c727db…`). Smoke: bad number → 400 INVALID_PHONE. Existing host_phone rows not backfilled.
+`_shared/contactPhone.ts`: Georgian shapes → `+995`+9 digits; other countries via phone-otp's `classifyInternational` (foreign hosts welcome); anything else 400 `INVALID_PHONE` / `MISSING_PHONE`. Stored as E.164 (host_phone used to be stored as typed, 7 formats; it also went unescaped into the admin email). property-application-handler `6e9b7ba9…`, corporate-application-handler `ac533a3c…`, contactPhone.ts `823d050e…` verified by hash; previous builds = repo HEAD before (`bb9f9fa9…`, `68c727db…`). Smoke: bad number → 400 INVALID_PHONE. Existing host_phone rows backfilled 2026-12-05 (below).
+
+### host_phone converted to E.164 — applied 2026-12-05 07:49:07 UTC
+Migration `20261205090000_host_phone_e164.sql` (owner request): the old as-typed `host_phone` rows → `+995` + 9 digits, with the same Georgian rules as `_shared/contactPhone.ts`, written in SQL (no numbers in the repo). Every change and every refusal recorded in `ops.host_phone_backfill` (before/after; undo statement in the migration header). Guards: only `+995`+9 results, ≤ 100 changes. Dry run on a local copy of all 146 values matched `contactPhone()` exactly. Tests `supabase/tests/db/host_phone_e164_test.py` (5/5 mutants caught).
+Result: 74 converted, 67 were already E.164 → 141 of 146 in one format. **5 left for the owner, untouched:**
+- 71331f5f approved "კოტეჯი მთასთან და მდინარესთან ახლოს" — two numbers in one field ("… ან …").
+- 830f0af2 approved "რაჭის მყუდრო სახლი" — `+955…` (likely a 995 typo; not guessed).
+- f4196670 approved "Heaven Shalauri" — `+995` + 8 digits (one short).
+- 565ea5ce rejected "trarsa" — 11 bare digits.
+- 7027bb59 rejected "Wooden House Kopiti" — `+995` + 8 digits.
 
 ## 1l. Phase 3 frontend — on preview branch `phase3-intl-phone` (not live)
 
@@ -1098,7 +1107,7 @@ imported nowhere (dead code), left alone.
   `ProfileCompletionGate` accepts email-method numbers.
 - 2026-12-05 (`f6b9774`): picker also on become-host and corporate (default +995, any country, E.164; server check §1k "Contact phones" is live). Host bookings list shows a "Verified by SMS / by email" badge from `bookings.guest_verification_method` (no contact details). Guest `BookingCard` host link uses `_shared/telLink.ts`; no link when unreadable. Picker number field has an aria-label; placeholder = sample number of the picked country.
 - Keyboard check (Playwright, local): Tab reaches the picker ("Country code"), then the number field ("Phone number"); placeholder and validation follow the country. Changing the country by keyboard could NOT be automated: headless Chromium on macOS can't drive the native select menu — owner to confirm by hand.
-- Left as is: admin `ExperienceBookingsPanel` builds `tel:` by hand; existing `host_phone` rows not backfilled to E.164.
+- Admin `ExperienceBookingsPanel` tel links now use the shared formatter (branch). `host_phone` backfilled (above).
 - become-host and corporate forms: unchanged, and **nothing stops a
   non-Georgian** — no phone validation client- or server-side; only admin
   approval gates them.
