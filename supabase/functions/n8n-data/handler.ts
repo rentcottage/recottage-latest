@@ -309,7 +309,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  */
 export const LISTING_COLUMNS =
   'id, title, location, property_type, price_per_night, max_guests, bedrooms, bathrooms, description, ' +
-  'categories, cover_photo_url, photo_urls, host_first_name, host_last_initial, created_at';
+  'categories, cover_photo_url, photo_urls, host_first_name, host_last_initial, created_at, amenities';
 
 /** Hard ceiling on short_description, "…" included (UTF-16 code units). */
 export const SHORT_DESCRIPTION_MAX = 200;
@@ -418,6 +418,11 @@ const RUN_URL_RE = /^https:\/\/github\.com\/rentcottage\/rentcottage-reels\/acti
 const AS_OF_WINDOW_MS = 8 * 86_400_000;
 /** Ceiling on avoid_recent_days. */
 export const MAX_AVOID_RECENT_DAYS = 30;
+export const CAPTION_HISTORY_RPC = 'social_caption_history';
+export const DETAIL_OVERRIDES_RPC = 'social_detail_overrides';
+/** config/caption-pool.yml ids, as the migration's check constraint. */
+const CAPTION_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const MAX_CAPTION_HISTORY_DAYS = 60;
 export const PHOTO_SIZES_GET_RPC = 'social_photo_sizes_get';
 export const PHOTO_SIZES_PUT_RPC = 'social_photo_sizes_put';
 /** Only our own, never-rewritten photo objects are cached (migration 20261204190000). */
@@ -542,6 +547,31 @@ export function shortDescription(description: unknown): string | null {
   // "Meaningful" = at least three letters in any script.
   if ((text.match(/\p{L}/gu) ?? []).length < 3) return null;
   return truncate(text, SHORT_DESCRIPTION_MAX);
+}
+
+/** Ceilings on description_sentences: how many, and how long one may be. */
+export const MAX_SENTENCES = 60;
+export const MAX_SENTENCE_LENGTH = 300;
+
+/**
+ * The description cut into sentences and lines for the Georgian caption's
+ * detail line (rentcottage-reels lib/detail.js), with the same contact rule as
+ * short_description: a piece that carried contact data is dropped whole.
+ * Words are left exactly as the host wrote them.
+ */
+export function descriptionSentences(description: unknown): string[] {
+  if (typeof description !== 'string') return [];
+  return redactContacts(description)
+    .split(/\n+|(?<=[.!?…]) +/u)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.includes(MARK) && s.length <= MAX_SENTENCE_LENGTH && (s.match(/\p{L}/gu) ?? []).length >= 3)
+    .slice(0, MAX_SENTENCES);
+}
+
+/** The listing's amenity names (fixed labels from the site's form), at most 50 short strings. */
+function amenityList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((a): a is string => typeof a === 'string' && a.trim() !== '' && a.length <= 60).map((a) => a.trim()).slice(0, 50);
 }
 
 /** "Nino" + "P" → "Nino P." — the display name the public site uses. */
@@ -739,12 +769,36 @@ function publicListing(r: Row): Row {
     bedrooms: asNumber(r.bedrooms),
     bathrooms: asNumber(r.bathrooms),
     short_description: shortDescription(r.description),
+    description_sentences: descriptionSentences(r.description),
+    amenities: amenityList(r.amenities),
     categories: Array.isArray(r.categories) ? r.categories : [],
     cover_photo_url: r.cover_photo_url ?? (Array.isArray(r.photo_urls) ? r.photo_urls[0] ?? null : null),
     photo_urls: Array.isArray(r.photo_urls) ? r.photo_urls : [],
     host_display_name: displayName(r.host_first_name, r.host_last_initial),
     url: `${SITE_ORIGIN}/property/${r.id}`,
   };
+}
+
+/**
+ * Each listing's hand-written detail line (ops.social_detail_overrides,
+ * migration 20261206120000), or null. One RPC for the whole response. If it
+ * cannot be read every override is null: the caption falls back to the
+ * host's own sentence, and the post still goes out.
+ */
+async function withDetailOverrides(db: Db, listings: Row[]): Promise<Row[]> {
+  const out = listings.map((l) => ({ ...l, detail_override: null as string | null }));
+  if (out.length === 0) return out;
+  try {
+    if (typeof db.rpc !== 'function') return out;
+    const { data, error } = await db.rpc(DETAIL_OVERRIDES_RPC, { p_ids: out.map((l) => l.id) });
+    if (error || !Array.isArray(data)) return out;
+    const by = new Map<string, string>();
+    for (const r of data as Row[]) {
+      if (typeof r.listing_id === 'string' && typeof r.detail === 'string' && r.detail.trim()) by.set(r.listing_id, r.detail.trim());
+    }
+    for (const l of out) l.detail_override = by.get(String(l.id)) ?? null;
+  } catch { /* overrides are optional */ }
+  return out;
 }
 
 /** b) Listings for a social post — see pickRotating for the rotation rule. */
@@ -796,8 +850,8 @@ const listingsForSocial: Action = async (body, { db, now }) => {
 
   const seed = rotationSeed(now());
   if (order === 'rotation') {
-    const listings = pickRotating(candidates as { id: string }[], count, seed)
-      .map((row) => publicListing(row as Row));
+    const listings = await withDetailOverrides(db, pickRotating(candidates as { id: string }[], count, seed)
+      .map((row) => publicListing(row as Row)));
     return {
       generated_at: now().toISOString(),
       rotation_seed: seed,
@@ -841,10 +895,10 @@ const listingsForSocial: Action = async (body, { db, now }) => {
     ? orderLeastRecentlyPosted(pool, lastPosted, seed)
     : pickRotating(pool, pool.length, seed);
   const picked = ordered.slice(0, count) as Row[];
-  const listings = picked.map((row) => ({
+  const listings = await withDetailOverrides(db, picked.map((row) => ({
     ...publicListing(row),
     last_posted_at: lastPosted.get(String(row.id)) ?? null,
-  }));
+  })));
 
   return {
     generated_at: now().toISOString(),
@@ -920,16 +974,44 @@ const recordPost: Action = async (body, { db }) => {
     runUrl = asString(body.run_url);
     if (!runUrl || !RUN_URL_RE.test(runUrl)) throw new HttpError(400, 'Invalid run_url');
   }
+  // Which caption lines the post used (optional; older callers send neither).
+  const captionId = (key: 'hook_id' | 'question_id'): string | null => {
+    const v = body[key];
+    if (v === undefined || v === null) return null;
+    if (typeof v !== 'string' || v.length > 40 || !CAPTION_ID_RE.test(v)) throw new HttpError(400, `Invalid ${key}`);
+    return v;
+  };
+  const hookId = captionId('hook_id');
+  const questionId = captionId('question_id');
   if (typeof db.rpc !== 'function') throw new HttpError(500, 'Request failed');
   const { data, error } = await db.rpc(RECORD_POST_RPC, {
     p_slot: slot, p_listing_id: listingId, p_platform: platform, p_media_id: mediaId,
     p_posted_at: new Date(postedAt).toISOString(), p_run_url: runUrl,
+    p_hook_id: hookId, p_question_id: questionId,
   });
   if (error) {
     if (/SOCIAL_POST_TIME/.test(String(error.message ?? ''))) throw new HttpError(400, 'Invalid posted_at');
     throw new HttpError(500, 'Request failed');
   }
   return { recorded: true, id: typeof data === 'number' ? data : Number(data) || null, returned: 1 };
+};
+
+/**
+ * b6) The hook and question ids of the posts of the last `days` days, for the
+ * caption's no-repeat rule → { posts: [{ hook_id, question_id, posted_at }] }.
+ */
+const captionHistory: Action = async (body, { db, now }) => {
+  const days = body.days;
+  if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > MAX_CAPTION_HISTORY_DAYS) throw new HttpError(400, 'Invalid days');
+  if (typeof db.rpc !== 'function') throw new HttpError(500, 'Request failed');
+  const since = new Date(now().getTime() - days * 86_400_000).toISOString();
+  const { data, error } = await db.rpc(CAPTION_HISTORY_RPC, { p_since: since });
+  if (error || !Array.isArray(data)) throw new HttpError(500, 'Request failed');
+  const id = (v: unknown) => (typeof v === 'string' && CAPTION_ID_RE.test(v) ? v : null);
+  const posts = (data as Row[])
+    .filter((r) => typeof r.posted_at === 'string')
+    .map((r) => ({ hook_id: id(r.hook_id), question_id: id(r.question_id), posted_at: new Date(r.posted_at).toISOString() }));
+  return { since, posts, returned: posts.length };
 };
 
 /**
@@ -978,8 +1060,8 @@ const availableWeekend: Action = async (body, { db, now }) => {
   }
 
   const seed = rotationSeed(at);
-  const listings = pickRotating(free as { id: string }[], count, seed)
-    .map((row) => publicListing(row as Row));
+  const listings = await withDetailOverrides(db, pickRotating(free as { id: string }[], count, seed)
+    .map((row) => publicListing(row as Row)));
 
   return {
     generated_at: at.toISOString(),
@@ -1092,6 +1174,7 @@ export const ACTIONS: Record<string, Action> = {
   'weekly-report': weeklyReport,
   'listings-for-social': listingsForSocial,
   'record-post': recordPost,
+  'caption-history': captionHistory,
   'photo-sizes': photoSizes,
   'record-photo-sizes': recordPhotoSizes,
   'available-weekend': availableWeekend,

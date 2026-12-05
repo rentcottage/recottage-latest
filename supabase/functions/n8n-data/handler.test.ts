@@ -13,6 +13,10 @@ import {
   ACTIONS,
   AVAILABILITY_CONCURRENCY,
   AVAILABILITY_RPC,
+  CAPTION_HISTORY_RPC,
+  DETAIL_OVERRIDES_RPC,
+  MAX_SENTENCE_LENGTH,
+  descriptionSentences,
   CLEANUP_PAGE_SIZE,
   CONTACT_MARK,
   LISTING_COLUMNS,
@@ -130,6 +134,8 @@ class FakeDb {
   /** The posts log (ops.social_posts) as the two SQL functions see it. */
   posts: Row[] = [];
   photoSizes: Row[] = [];
+  /** ops.social_detail_overrides: listing id → detail. 'error' makes the RPC fail. */
+  overrides: Map<string, string> | 'error' = new Map();
   postsLog: 'ok' | 'error' | 'throw' = 'ok';
   rpc(fn: string, args: Row) {
     this.rpcCalls.push({ fn, args });
@@ -143,6 +149,16 @@ class FakeDb {
         if (!last.has(p.listing_id) || Date.parse(p.posted_at) > Date.parse(last.get(p.listing_id)!)) last.set(p.listing_id, p.posted_at);
       }
       return Promise.resolve({ data: [...last].map(([listing_id, last_posted_at]) => ({ listing_id, last_posted_at, posts: 1 })), error: null });
+    }
+    if (fn === DETAIL_OVERRIDES_RPC) {
+      if (this.overrides === 'error') return Promise.resolve({ data: null, error: { message: 'boom host=10.0.0.9' } });
+      const o = this.overrides;
+      return Promise.resolve({ data: (args.p_ids as string[]).filter((id) => o.has(id)).map((id) => ({ listing_id: id, detail: o.get(id) })), error: null });
+    }
+    if (fn === CAPTION_HISTORY_RPC) {
+      if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'boom host=10.0.0.9' } });
+      const since = Date.parse(String(args.p_since));
+      return Promise.resolve({ data: this.posts.filter((p) => Date.parse(p.posted_at) >= since && (p.hook_id || p.question_id)).map((p) => ({ hook_id: p.hook_id ?? null, question_id: p.question_id ?? null, posted_at: p.posted_at })), error: null });
     }
     if (fn === PHOTO_SIZES_GET_RPC) {
       if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'boom' } });
@@ -158,7 +174,7 @@ class FakeDb {
       if (this.postsLog === 'error') return Promise.resolve({ data: null, error: { message: 'insert failed host=10.0.0.9' } });
       const dup = this.posts.findIndex((p) => p.platform === args.p_platform && p.media_id === args.p_media_id);
       if (dup >= 0) return Promise.resolve({ data: dup + 1, error: null });
-      this.posts.push({ slot: args.p_slot, listing_id: args.p_listing_id, platform: args.p_platform, media_id: args.p_media_id, posted_at: args.p_posted_at, run_url: args.p_run_url });
+      this.posts.push({ slot: args.p_slot, listing_id: args.p_listing_id, platform: args.p_platform, media_id: args.p_media_id, posted_at: args.p_posted_at, run_url: args.p_run_url, hook_id: args.p_hook_id ?? null, question_id: args.p_question_id ?? null });
       return Promise.resolve({ data: this.posts.length, error: null });
     }
     const id = String(args?.p_property_id ?? '');
@@ -425,9 +441,9 @@ test('ROUTING GET → 405, unknown action → 400, bad JSON → 400', async () =
   assert.equal(h.db.calls.length, 0, 'no action ran');
 });
 
-test('ROUTING the whitelist holds exactly the nine actions', () => {
+test('ROUTING the whitelist holds exactly the ten actions', () => {
   assert.deepEqual(Object.keys(ACTIONS).sort(), [
-    'available-weekend', 'ig-image-upload-url', 'listings-for-social', 'photo-sizes', 'record-photo-sizes', 'record-post', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
+    'available-weekend', 'caption-history', 'ig-image-upload-url', 'listings-for-social', 'photo-sizes', 'record-photo-sizes', 'record-post', 'reel-cleanup', 'reel-upload-url', 'weekly-report',
   ]);
 });
 
@@ -473,8 +489,9 @@ test('listings-for-social returns the documented shape and reads public_properti
   for (const l of r.body.listings) {
     assert.deepEqual(Object.keys(l).sort(), [
       'bathrooms', 'bedrooms', 'categories', 'cover_photo_url', 'host_display_name', 'id', 'location',
+      'amenities', 'description_sentences', 'detail_override',
       'max_guests', 'photo_urls', 'price_per_night', 'property_type', 'short_description', 'title', 'url',
-    ]);
+    ].sort());
     for (const k of ['max_guests', 'bedrooms', 'bathrooms']) {
       assert.ok(l[k] === null || (typeof l[k] === 'number' && Number.isFinite(l[k])), `${k} = ${JSON.stringify(l[k])}`);
     }
@@ -885,15 +902,26 @@ test('SOURCES no action ever queries a base table — only the two PII-free view
       assert.ok(['marketing_weekly_stats', 'public_properties'].includes(t), `unexpected source ${t}`);
     }
     // An RPC is a second way to reach a base table, so it is pinned the same
-    // way: one function name, one argument, and that argument a listing id.
+    // way: two function names, one argument, listing ids only. The detail
+    // overrides (one call per listing response) take the returned listings' ids.
     for (const c of h.db.rpcCalls) {
+      if (c.fn === DETAIL_OVERRIDES_RPC) {
+        assert.deepEqual(Object.keys(c.args), ['p_ids']);
+        assert.ok((c.args.p_ids as string[]).length > 0 && (c.args.p_ids as string[]).every((id) => h.db.listings.some((l) => l.id === id)), 'override ids must be listing ids');
+        continue;
+      }
       assert.equal(c.fn, AVAILABILITY_RPC, `${JSON.stringify(body)} called RPC ${c.fn}`);
       assert.deepEqual(Object.keys(c.args), ['p_property_id'], `${JSON.stringify(body)} passed ${JSON.stringify(c.args)}`);
       assert.ok(h.db.listings.some((l) => l.id === c.args.p_property_id), 'the RPC argument must be a listing id');
     }
   }
-  // Only available-weekend may call an RPC at all.
-  for (const body of [{ action: 'weekly-report' }, { action: 'listings-for-social' },
+  // Only the listing actions may call an RPC at all (listings-for-social: the overrides only).
+  {
+    const h = harness();
+    await h.call({ action: 'listings-for-social' });
+    assert.deepEqual(h.db.rpcCalls.map((c) => c.fn), [DETAIL_OVERRIDES_RPC]);
+  }
+  for (const body of [{ action: 'weekly-report' },
     { action: 'reel-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' },
     { action: 'ig-image-upload-url', listing_id: '11110000-2222-4222-8222-333333333333' }, { action: 'reel-cleanup' }]) {
     const h = harness();
@@ -1516,15 +1544,19 @@ test('WEEKEND every candidate is probed, with the site’s RPC and nothing else'
   const h = harness();
   const r = await h.call({ action: 'available-weekend' });
   assert.equal(r.status, 200);
-  const probed = h.db.rpcCalls.map((c) => c.fn);
+  const probed = h.db.rpcCalls.map((c) => c.fn).filter((fn) => fn !== DETAIL_OVERRIDES_RPC);
   assert.equal(probed.length, h.db.listings.length, 'every candidate must be checked');
   assert.deepEqual([...new Set(probed)], [AVAILABILITY_RPC]);
+  const probes = h.db.rpcCalls.filter((c) => c.fn === AVAILABILITY_RPC);
   assert.deepEqual(
-    h.db.rpcCalls.map((c) => c.args.p_property_id).sort(),
+    probes.map((c) => c.args.p_property_id).sort(),
     h.db.listings.map((l) => l.id).sort(),
   );
   // The RPC takes one argument and it is a listing id — no dates, no filters.
-  for (const c of h.db.rpcCalls) assert.deepEqual(Object.keys(c.args), ['p_property_id']);
+  for (const c of probes) assert.deepEqual(Object.keys(c.args), ['p_property_id']);
+  // After the probes, one overrides lookup for the returned listings only.
+  assert.deepEqual(h.db.rpcCalls.at(-1)!.fn, DETAIL_OVERRIDES_RPC);
+  assert.deepEqual(h.db.rpcCalls.at(-1)!.args.p_ids, (r.body.listings as Row[]).map((l) => l.id));
 });
 
 test('WEEKEND the probes are batched, not fired all at once', async () => {
@@ -1684,14 +1716,14 @@ test('WEEKEND min_photos, region and category narrow the candidates before anyth
   const r = await photos.call({ action: 'available-weekend', min_photos: 3 });
   assert.equal(r.body.candidates, 1, 'the one-photo listing must not be a candidate');
   assert.equal(r.body.available, 1);
-  assert.equal(photos.db.rpcCalls.length, 1, 'a filtered-out listing must not be probed');
+  assert.equal(photos.db.rpcCalls.filter((c) => c.fn === AVAILABILITY_RPC).length, 1, 'a filtered-out listing must not be probed');
   assert.equal(r.body.listings[0].id, photos.db.listings[1].id);
 
   const filtered = harness();
   const f = await filtered.call({ action: 'available-weekend', category: 'Winery', region: 'Kazbegi' });
   assert.deepEqual(filtered.db.calls[0].filters, ['categories⊇Winery', 'location~%Kazbegi%']);
   assert.ok(f.body.candidates > 0 && f.body.candidates < 12);
-  assert.equal(filtered.db.rpcCalls.length, f.body.candidates);
+  assert.equal(filtered.db.rpcCalls.filter((c) => c.fn === AVAILABILITY_RPC).length, f.body.candidates);
 });
 
 test('WEEKEND the number of probes is bounded however big the catalogue gets', async () => {
@@ -1700,7 +1732,7 @@ test('WEEKEND the number of probes is bounded however big the catalogue gets', a
   const r = await h.call({ action: 'available-weekend' });
   assert.equal(r.body.candidates, MAX_AVAILABILITY_CHECKS + 25);
   assert.equal(r.body.checked, MAX_AVAILABILITY_CHECKS);
-  assert.equal(h.db.rpcCalls.length, MAX_AVAILABILITY_CHECKS);
+  assert.equal(h.db.rpcCalls.filter((c) => c.fn === AVAILABILITY_RPC).length, MAX_AVAILABILITY_CHECKS);
 });
 
 test('WEEKEND ROTATION stable within a day, different across days, over free listings only', async () => {
@@ -1943,7 +1975,7 @@ test('LRP counts only the named slots, and only posts before as_of', async () =>
   assert.equal(photos[9], plain[0]);
   const before = await h.call({ ...LRP, as_of: daysAgo(0, 2) });
   assert.deepEqual(ids(before), plain, 'posts at/after as_of are invisible: a later slot recomputing an earlier one sees what it saw');
-  assert.equal(h.db.rpcCalls.at(-1)!.args.p_before, daysAgo(0, 2));
+  assert.equal(h.db.rpcCalls.filter((c) => c.fn === LAST_POSTED_RPC).at(-1)!.args.p_before, daysAgo(0, 2));
 });
 
 test('LRP still honours exclude_ids, filters and count', async () => {
@@ -1989,7 +2021,7 @@ test('record-post stores one post; the same media id again is a no-op', async ()
   assert.deepEqual([r.status, r.body.recorded, r.body.id], [200, true, 1]);
   assert.equal((await h.call(REC)).body.id, 1);
   assert.equal(h.db.posts.length, 1);
-  assert.deepEqual(h.db.rpcCalls[0], { fn: RECORD_POST_RPC, args: { p_slot: 'reel', p_listing_id: REC.listing_id, p_platform: 'instagram', p_media_id: REC.media_id, p_posted_at: REC.posted_at, p_run_url: REC.run_url } });
+  assert.deepEqual(h.db.rpcCalls[0], { fn: RECORD_POST_RPC, args: { p_slot: 'reel', p_listing_id: REC.listing_id, p_platform: 'instagram', p_media_id: REC.media_id, p_posted_at: REC.posted_at, p_run_url: REC.run_url, p_hook_id: null, p_question_id: null } });
   const fb = await h.call({ ...REC, platform: 'facebook', media_id: '29319200204403094', run_url: undefined });
   assert.equal(fb.status, 200);
   assert.equal(h.db.posts[1].run_url, null);
@@ -2092,4 +2124,62 @@ test('photo sizes: validation; transient failures are never cacheable; db errors
   assert.equal((await h.call({ action: 'photo-sizes', urls: Array.from({ length: 201 }, (_, i) => PHOTO(i)) })).status, 400);
   h.db.postsLog = 'error';
   assert.deepEqual((await h.call({ action: 'photo-sizes', urls: [PHOTO(1)] })).body, { error: 'Request failed' });
+});
+
+// ── Captions (migration 20261206150000, 20261206120000) ──────────────────────
+
+test('description_sentences: the host\'s words, contact sentences dropped whole, nothing else changed', () => {
+  assert.deepEqual(descriptionSentences('სახლი მდინარის პირას. ტელ: +995 599 12 34 56\nბუხარი და ტერასა!  ეზო  დიდია'),
+    ['სახლი მდინარის პირას.', 'ბუხარი და ტერასა!', 'ეზო  დიდია'.replace('  ', ' ')]);
+  assert.deepEqual(descriptionSentences('Write to host@example.test. Lovely garden.'), ['Lovely garden.']);
+  assert.deepEqual(descriptionSentences(null), []);
+  assert.deepEqual(descriptionSentences('x'.repeat(MAX_SENTENCE_LENGTH + 1)), [], 'too long to be one sentence');
+});
+
+test('listings carry sentences, amenities and the override; an unreadable override table is null, never a failure', async () => {
+  const h = harness();
+  h.db.listings = listingRows(4).map((l, i) => ({ ...l, amenities: i === 0 ? ['WiFi', 'Hot Tub', 42] : null }));
+  const first = h.db.listings[0].id as string;
+  h.db.overrides = new Map([[first, ' სახლი ტბის პირას. ']]);
+  const r = await h.call({ action: 'listings-for-social', count: 4 });
+  const byId = new Map((r.body.listings as Row[]).map((l) => [l.id, l]));
+  assert.equal(byId.get(first)!.detail_override, 'სახლი ტბის პირას.');
+  assert.deepEqual(byId.get(first)!.amenities, ['WiFi', 'Hot Tub']);
+  for (const l of r.body.listings as Row[]) {
+    assert.ok(Array.isArray(l.description_sentences));
+    assert.ok(!(l.description_sentences as string[]).some((s) => /@|\d{3} ?\d{2} ?\d{2}/.test(s)), 'no contact data');
+    if (l.id !== first) assert.equal(l.detail_override, null);
+  }
+  h.db.overrides = 'error';
+  const e = await h.call({ action: 'listings-for-social', count: 4 });
+  assert.equal(e.status, 200);
+  assert.ok((e.body.listings as Row[]).every((l) => l.detail_override === null));
+  assert.ok(!JSON.stringify(e.body).includes('10.0.0.9'));
+});
+
+test('record-post stores the hook and question ids; a bad id is a 400', async () => {
+  const h = harness();
+  h.db.listings = listingRows(2);
+  const r = await h.call({ ...REC, hook_id: 'mtn-ski-01', question_id: 'q-any-02' });
+  assert.equal(r.status, 200);
+  assert.deepEqual([h.db.posts[0].hook_id, h.db.posts[0].question_id], ['mtn-ski-01', 'q-any-02']);
+  for (const bad of [{ hook_id: 'Mtn 01' }, { hook_id: 5 }, { question_id: 'x'.repeat(41) }, { question_id: "q'; drop" }]) {
+    assert.equal((await h.call({ ...REC, media_id: '777', ...bad })).status, 400, JSON.stringify(bad));
+  }
+});
+
+test('caption-history: the ids of the last N days, oldest first; days validated; a log failure is a generic 500', async () => {
+  const h = harness();
+  h.db.posts.push(
+    { slot: 'morning', listing_id: 'a', platform: 'facebook', media_id: '1', posted_at: daysAgo(3), hook_id: 'mtn-01', question_id: null },
+    { slot: 'morning', listing_id: 'a', platform: 'instagram', media_id: '2', posted_at: daysAgo(20), hook_id: 'any-01', question_id: 'q-any-01' },
+    { slot: 'reel', listing_id: 'b', platform: 'facebook', media_id: '3', posted_at: daysAgo(1) },
+  );
+  const r = await h.call({ action: 'caption-history', days: 14 });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.posts, [{ hook_id: 'mtn-01', question_id: null, posted_at: daysAgo(3) }]);
+  assert.deepEqual(h.db.rpcCalls.map((c) => [c.fn, Object.keys(c.args)]), [[CAPTION_HISTORY_RPC, ['p_since']]]);
+  for (const days of [0, 61, 1.5, '14', undefined]) assert.equal((await h.call({ action: 'caption-history', days })).status, 400, String(days));
+  h.db.postsLog = 'error';
+  assert.deepEqual((await h.call({ action: 'caption-history', days: 14 })).body, { error: 'Request failed' });
 });
