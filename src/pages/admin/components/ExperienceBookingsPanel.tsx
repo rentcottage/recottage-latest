@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useT } from '../../../i18n';
+import { telHref } from '../../../../supabase/functions/_shared/telLink.ts';
 const ADMIN_URL = `${import.meta.env.VITE_PUBLIC_SUPABASE_URL}/functions/v1/admin-host-actions`;
 const ANON = import.meta.env.VITE_PUBLIC_SUPABASE_ANON_KEY as string;
 const adminHeaders = () => ({
@@ -384,9 +385,14 @@ export default function ExperienceBookingsPanel() {
                         </div>
                         <div className="flex items-center gap-2 text-sm text-gray-700">
                           <i className="ri-phone-line text-gray-400 w-4"></i>
-                          <a href={`tel:${b.customer_phone}`} className="hover:text-red-500 transition-colors">
-                            {b.customer_phone}
-                          </a>
+                          {/* Shared formatter: a full international number, or no link if unreadable. */}
+                          {telHref(b.customer_phone) ? (
+                            <a href={telHref(b.customer_phone)!} className="hover:text-red-500 transition-colors">
+                              {b.customer_phone}
+                            </a>
+                          ) : (
+                            <span>{b.customer_phone}</span>
+                          )}
                         </div>
                         {b.customer_email && (
                           <div className="flex items-center gap-2 text-sm text-gray-700">
@@ -426,15 +432,17 @@ export default function ExperienceBookingsPanel() {
                     )}
                     {/* Contact action buttons */}
                     <div className="flex flex-wrap gap-2 mt-3 pt-3 border-t border-line">
-                      <a
-                        href={`tel:${b.customer_phone}`}
-                        className="flex items-center gap-1.5 px-3 py-2 bg-green-50 text-green-700 text-xs font-medium rounded-lg hover:bg-green-100 cursor-pointer transition-colors whitespace-nowrap"
-                      >
-                        <div className="w-3.5 h-3.5 flex items-center justify-center">
-                          <i className="ri-phone-line"></i>
-                        </div>
-                        {t('admin.experienceBookings.callCustomer')}
-                      </a>
+                      {telHref(b.customer_phone) && (
+                        <a
+                          href={telHref(b.customer_phone)!}
+                          className="flex items-center gap-1.5 px-3 py-2 bg-green-50 text-green-700 text-xs font-medium rounded-lg hover:bg-green-100 cursor-pointer transition-colors whitespace-nowrap"
+                        >
+                          <div className="w-3.5 h-3.5 flex items-center justify-center">
+                            <i className="ri-phone-line"></i>
+                          </div>
+                          {t('admin.experienceBookings.callCustomer')}
+                        </a>
+                      )}
                       {b.customer_email && (
                         <a
                           href={`mailto:${b.customer_email}`}
