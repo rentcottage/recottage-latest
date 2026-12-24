@@ -86,7 +86,7 @@ def listing(photos, cover=None):
 
 
 # References
-fam = lambda s: [f'{s}.jpg', f'{s}-400.webp', f'{s}-1600.webp']
+fam = lambda s: [f'{s}.jpg', f'{s}-400.webp', f'{s}-800.webp', f'{s}-1600.webp']
 for s in ('1-a_b', '2-b', '3-c', '4-json', '5-cached', '6-enc', 'dir/activities/7'):
     for n in fam(s):
         obj(n)
@@ -115,7 +115,7 @@ check(q('select name from ops.storage_delete_queue') == '2-b.jpg', 'dropping the
 check(candidates('queue')[1] == set(), 'nothing is deleted in the first 2 hours')
 q("update ops.storage_delete_queue set queued_at=now()-interval '3 hours'")
 rid, c = candidates('queue')
-check(c == set(fam('2-b')), f'the photo and both copies are deleted, no other orphan: {sorted(c)}')
+check(c == set(fam('2-b')), f'the photo and all three copies are deleted, no other orphan: {sorted(c)}')
 other = listing(['2-b.jpg'])
 check(candidates('queue')[1] == set(), 'a queued photo that is used again is kept')
 q(f"delete from public.property_applications where id='{other}'")
