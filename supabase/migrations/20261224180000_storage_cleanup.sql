@@ -3,7 +3,7 @@
 --   1. QUEUE  Triggers on every table that holds photo URLs queue a path when a
 --      row stops using it (photo removed or replaced, listing deleted),
 --      whoever wrote the row: site, admin panel, mobile app or SQL. The daily
---      run deletes the file and its -400/-1600 copies. It runs after the
+--      run deletes the file and its -400/-800/-1600 copies. It runs after the
 --      nightly site rebuild, so no published page points at a deleted file.
 --   2. SWEEP  Monthly: any object nothing references, older than 7 days (an
 --      upload in the middle of an edit is never caught).
@@ -91,7 +91,7 @@ begin
 end;
 $$;
 
--- Objects nothing uses. A display copy (-400/-1600.webp) is in use while any
+-- Objects nothing uses. A display copy (-400/-800/-1600.webp) is in use while any
 -- referenced photo has the same base name. Names with unusual characters could
 -- be written differently in a URL, so they are never offered for deletion.
 create or replace function ops.unreferenced_objects()
@@ -112,9 +112,10 @@ as $$
   -- Join keys are computed once per object, so each check below is a hash join.
   x as materialized (
     select obj.*,
-           case when key ~ '-(400|1600)\.webp$'
-                then pg_catalog.regexp_replace(key, '-(400|1600)\.webp$', '') end copy_of,
+           case when key ~ '-(400|800|1600)\.webp$'
+                then pg_catalog.regexp_replace(key, '-(400|800|1600)\.webp$', '') end copy_of,
            pg_catalog.regexp_replace(key, '\.[^.]*$', '-400.webp')  copy_400,
+           pg_catalog.regexp_replace(key, '\.[^.]*$', '-800.webp')  copy_800,
            pg_catalog.regexp_replace(key, '\.[^.]*$', '-1600.webp') copy_1600
       from obj
   )
@@ -124,6 +125,7 @@ as $$
      and not exists (select 1 from stems where stems.s = x.copy_of)
      -- an original whose display copy is linked directly stays too
      and not exists (select 1 from keys where keys.k = x.copy_400)
+     and not exists (select 1 from keys where keys.k = x.copy_800)
      and not exists (select 1 from keys where keys.k = x.copy_1600)
 $$;
 
@@ -146,6 +148,7 @@ begin
           where q.bucket_id = u.bucket_id and q.queued_at < now() - interval '2 hours'
             and u.name in (q.name,
                            pg_catalog.regexp_replace(q.name, '\.[^./]*$', '-400.webp'),
+                           pg_catalog.regexp_replace(q.name, '\.[^./]*$', '-800.webp'),
                            pg_catalog.regexp_replace(q.name, '\.[^./]*$', '-1600.webp')));
     return;
   end if;
