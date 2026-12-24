@@ -1114,6 +1114,56 @@ imported nowhere (dead code), left alone.
 
 ---
 
+## 1m. Storage cleanup — live 2026-12-24
+
+**One-off:** 1,157 unreferenced files (170,277,671 bytes) were deleted from
+`property-photos` and `experience-photos`; the total went from 711.6 to
+541.3 MB. All 422 originals are in `~/rentcottage-photo-backup` (sha256
+checked against its manifest). The 27 experience photos are in
+`~/rentcottage-photo-backup-experience-photos`.
+
+**Where they came from:** mostly repeated `/become-host` submits. Each retry
+uploaded every photo again. The fix (`uploadedPhotos` in
+`become-host/page.tsx` reuses what is already uploaded) is on preview branch
+`fix/become-host-photo-reuse`, **not live**, awaiting the owner's click-through.
+
+**Ongoing** (migrations `20261224180000`, `20261224180100`; function
+`storage-cleanup`):
+
+| Job | UTC | What |
+|---|---|---|
+| `storage-cleanup-queue` | `20 1 * * *` | files a row stopped using, queued by the `queue_removed_photos` triggers on `property_applications`, `property_activities`, `experiences`, `profiles` |
+| `storage-cleanup-sweep` | `40 1 1 * *` | anything unreferenced and older than 7 days |
+
+- The daily job runs after the nightly rebuild (23:10 UTC), so published pages
+  never point at a deleted file.
+- References are re-checked right before deleting, in every column of every
+  table in `public` and `ops` plus `auth.users`. `ops.social_photo_sizes` is
+  not a reference: it is a cache.
+- The sweep refuses to run if it wants more than 50 files and over 25% of a bucket.
+- `social-videos` is left to `reel-cleanup`.
+- Runs: `select * from ops.storage_cleanup_runs order by id desc;` (no
+  `finished_at` = failed). Files: `ops.storage_deletions`.
+- Dry run: `select ops.run_storage_cleanup('sweep', true);`
+- Tests: `supabase/tests/db/storage_cleanup_test.py`,
+  `supabase/functions/storage-cleanup/handler.test.ts`.
+
+**Rejected listings** (migrations `20261224190000`, `20261224190100`):
+`property_applications.rejected_at` is set by a trigger on every rejection and
+cleared if the listing leaves `rejected`. The daily job `rejected-photos-90d`
+(`10 1 * * *`) empties `photo_urls`/`cover_photo_url` 90 days later, and the
+queue job deletes the files the next night. The listing row stays. The 31
+rejected listings that had photos were cleared by hand on 2026-12-24 (405
+files, 49.6 MB; total then 491.7 MB). Their old URLs are in
+`~/rentcottage-rejected-photo-urls-2026-12-24.json`, the photos in the backup.
+
+**Free-plan limits:** the grace period ended 2026-12-24, so going over any
+quota can now return 402. The 17 Nov–17 Dec cycle used 4.93 of 5 GB cached
+egress, 3.9 GB of it on 27 Nov, the day of the photo backup and compression.
+Do not bulk-download the bucket on the Free plan.
+
+---
+
 ## 2. Open follow-ups
 
 1. **Cancelled pay-now test** — the cancelled pay-now booking attempt was never
@@ -1272,6 +1322,12 @@ imported nowhere (dead code), left alone.
     Sager (`89ab859e`) and კოტეჯი ჟა ღე (`9da5f832`), both 0 bookings.
 27. ~~Future admin "cleanup" deletions become bans~~ — **resolved
     2026-12-04** (§1h "Ban vs cleanup").
+28. **Hosts cannot delete photos from their own listing (queued, not built;
+    owner 2026-12-24).** `HostPropertyEditModal` can only add photos and set
+    the cover, so hosts re-submit the whole form instead. Needs a remove
+    button that updates `photo_urls` (and moves the cover if it was removed),
+    and a minimum photo count. Files need no extra work: the
+    `queue_removed_photos` trigger deletes them (§1m).
 
 ---
 

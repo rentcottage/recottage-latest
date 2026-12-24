@@ -83,3 +83,9 @@ verify_jwt = false
 # N8N_DATA_SECRET) is the gate. See n8n-data/handler.ts.
 [functions.n8n-data]
 verify_jwt = false
+
+# Invoked only by Supabase Cron (ops.run_storage_cleanup). Authorizes in code:
+# POST with `x-cron-secret` matching CRON_SECRET; every other caller gets
+# 401/405. The scheduler sends no user JWT, so gateway verification is off.
+[functions.storage-cleanup]
+verify_jwt = false
