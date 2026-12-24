@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import StoragePhoto from '../../../components/feature/StoragePhoto';
+import { fullWidthPhotoSize } from '../../../lib/imageUrl';
 import { useT } from '../../../i18n';
 
 interface PropertyGalleryProps {
@@ -11,6 +12,8 @@ export default function PropertyGallery({ images, title }: PropertyGalleryProps)
   const { t } = useT();
   const [showLightbox, setShowLightbox] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
+  // Decided once, so rotating the phone doesn't download the photo again.
+  const [mainSize] = useState(fullWidthPhotoSize);
 
   // Self-hosted placeholder — old readdy.ai fallback URL 400s (dead endpoint).
   const safeImages = images && images.length > 0 ? images : ['/cottage-placeholder.svg'];
@@ -71,7 +74,7 @@ export default function PropertyGallery({ images, title }: PropertyGalleryProps)
             {/* Hero: eager + high priority — it is the LCP element. */}
             <StoragePhoto
               src={safeImages[0]}
-              size="large"
+              size={mainSize}
               alt={`${title} — photo 1`}
               loading="eager"
               fetchPriority="high"
@@ -149,7 +152,7 @@ export default function PropertyGallery({ images, title }: PropertyGalleryProps)
             <StoragePhoto
               key={lightboxIndex}
               src={safeImages[lightboxIndex]}
-              size="large"
+              size={mainSize}
               alt={`${title} — photo ${lightboxIndex + 1}`}
               loading="eager"
               className="max-w-full max-h-full object-contain rounded-lg"

@@ -5,6 +5,7 @@
 //
 // For each original <name>.<ext> it writes, next to it:
 //   <name>-1600.webp   longest edge ≤1600px, quality 78   (property gallery)
+//   <name>-800.webp    longest edge ≤800px,  quality 74   (gallery on phones)
 //   <name>-400.webp    longest edge ≤400px,  quality 70   (cards, search, thumbs)
 // with cache-control "public, max-age=31536000". Originals are NEVER deleted
 // or modified. Already-generated variants are skipped, so re-running is safe.
@@ -142,7 +143,7 @@ if (args['retry-failed']) {
 todo = todo.slice(0, LIMIT);
 
 const report = [];
-const totals = { originals: 0, thumb: 0, large: 0, done: 0, alreadyDone: 0, failed: 0, uploaded: 0 };
+const totals = { originals: 0, thumb: 0, medium: 0, large: 0, done: 0, alreadyDone: 0, failed: 0, uploaded: 0 };
 let n = 0;
 
 await pool(todo, CONCURRENCY, async (o) => {
@@ -189,15 +190,16 @@ Objects in bucket            ${all.length}
   existing variants          ${variantsInBucket.length}
   empty (0-byte, broken)     ${empty.length}
   skipped, not a photo type  ${skippedType.length}${skippedType.length ? '  [' + [...new Set(skippedType.map((o) => o.mimetype || '?'))].join(', ') + ']' : ''}
-Processed                    ${totals.done}${totals.alreadyDone ? `  (+${totals.alreadyDone} already had both variants)` : ''}
+Processed                    ${totals.done}${totals.alreadyDone ? `  (+${totals.alreadyDone} already had every variant)` : ''}
 Failed                       ${totals.failed}
 
 Size of the processed originals   ${mb(totals.originals)}
 New -1600.webp files              ${mb(totals.large)}   (${totals.originals ? ((1 - totals.large / totals.originals) * 100).toFixed(0) : 0}% smaller)
+New -800.webp files               ${mb(totals.medium)}
 New -400.webp files               ${mb(totals.thumb)}   (${totals.originals ? ((1 - totals.thumb / totals.originals) * 100).toFixed(0) : 0}% smaller)
-Added to storage (both)           ${mb(totals.large + totals.thumb)}   (originals kept)
+Added to storage (all)            ${mb(totals.large + totals.medium + totals.thumb)}   (originals kept)
 
-Per photo, average: original ${(avg('original') / 1024).toFixed(0)} KB → 1600 ${(avg('large') / 1024).toFixed(0)} KB, 400 ${(avg('thumb') / 1024).toFixed(0)} KB
+Per photo, average: original ${(avg('original') / 1024).toFixed(0)} KB → 1600 ${(avg('large') / 1024).toFixed(0)} KB, 800 ${(avg('medium') / 1024).toFixed(0)} KB, 400 ${(avg('thumb') / 1024).toFixed(0)} KB
 ${APPLY ? `Uploaded ${totals.uploaded} files with cache-control "${CACHE_CONTROL}".` : 'Nothing was uploaded. Re-run with --apply to write the variants.'}`);
 
 if (empty.length) console.log(`\n${empty.length} zero-byte originals can't be fixed by this script (re-upload needed); listed in the report as "empty".`);

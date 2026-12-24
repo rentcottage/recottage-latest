@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../../../i18n';
 import { compressImage } from '../../../lib/imageCompression';
-import { ORIGINAL_COMPRESSION } from '../../../lib/photoUpload';
+import { ORIGINAL_COMPRESSION, uploadPhotoVariants } from '../../../lib/photoUpload';
+import StoragePhoto from '../../../components/feature/StoragePhoto';
 
 type CoverPosition = 'top' | 'center' | 'bottom';
 
@@ -107,6 +108,8 @@ export default function PhotoManager({
           body: compressed,
         });
         if (!put.ok) throw new Error(`storage ${put.status}`);
+        // Without these, every visitor would download the full original.
+        await uploadPhotoVariants(slot.data.path as string, compressed);
 
         added.push(slot.data.publicUrl as string);
       } catch (err) {
@@ -191,7 +194,7 @@ export default function PhotoManager({
         <div className="mb-3">
           <p className="text-[11px] text-gray-500 mb-1">{t('admin.hostApplications.cardPreview')}</p>
           <div className="w-72 rounded-xl overflow-hidden bg-gray-100" style={{ aspectRatio: '16/11' }}>
-            <img src={cover} alt="" className={`w-full h-full object-cover ${objectClass}`} />
+            <StoragePhoto src={cover} size="medium" className={`w-full h-full object-cover ${objectClass}`} />
           </div>
           <div className="flex items-center gap-1.5 mt-2">
             {(['top', 'center', 'bottom'] as CoverPosition[]).map((p) => (
@@ -220,7 +223,7 @@ export default function PhotoManager({
                   cover === url ? 'border-red-500' : 'border-transparent'
                 }`}
               >
-                <img src={url} alt="" className="w-full h-full object-cover" />
+                <StoragePhoto src={url} size="thumb" className="w-full h-full object-cover" />
               </div>
               <button
                 onClick={() => remove(url)}

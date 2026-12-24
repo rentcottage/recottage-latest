@@ -16,7 +16,7 @@ export const ORIGINAL_COMPRESSION = { maxEdge: 2000, quality: 0.8, format: 'jpeg
 
 /**
  * Compresses and uploads one property photo to `path` in the property-photos
- * bucket, then writes its -400 and -1600 WebP display variants next to it
+ * bucket, then writes its -400, -800 and -1600 WebP display variants next to it
  * (the same files scripts/optimize-images.mjs makes for older photos).
  *
  * Returns the ORIGINAL's public URL — that is what gets stored in photo_urls;
@@ -38,19 +38,32 @@ export async function uploadPropertyPhoto(
   const { error } = await bucket.upload(path, uploadFile, { contentType: uploadFile.type, cacheControl: CACHE_SECONDS, upsert: false });
   if (error) return { error };
 
-  await Promise.all(
-    Object.values(PHOTO_VARIANTS).map(async ({ edge, quality }) => {
-      const blob = await resizeToWebp(uploadFile, edge, quality / 100);
-      if (!blob) return;
-      const { error: vErr } = await bucket.upload(variantPath(path, edge), blob, {
-        contentType: 'image/webp',
-        cacheControl: CACHE_SECONDS,
-        upsert: false,
-      });
-      if (vErr) console.warn(`Photo variant ${edge} upload failed (original is fine):`, vErr);
-    }),
-  );
+  await uploadPhotoVariants(path, uploadFile);
 
   const { data } = bucket.getPublicUrl(path);
   return { url: data.publicUrl, path };
+}
+
+/**
+ * Writes the WebP display variants for a photo already stored at `path`.
+ * Never throws: without a variant, <StoragePhoto> shows the original.
+ */
+export async function uploadPhotoVariants(path: string, photo: File): Promise<void> {
+  const bucket = supabase.storage.from(PHOTO_BUCKET);
+  await Promise.all(
+    Object.values(PHOTO_VARIANTS).map(async ({ edge, quality }) => {
+      try {
+        const blob = await resizeToWebp(photo, edge, quality / 100);
+        if (!blob) return;
+        const { error } = await bucket.upload(variantPath(path, edge), blob, {
+          contentType: 'image/webp',
+          cacheControl: CACHE_SECONDS,
+          upsert: false,
+        });
+        if (error) throw error;
+      } catch (err) {
+        console.warn(`Photo variant ${edge} upload failed (original is fine):`, err);
+      }
+    }),
+  );
 }

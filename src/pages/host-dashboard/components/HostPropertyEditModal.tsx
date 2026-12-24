@@ -258,7 +258,7 @@ export default function HostPropertyEditModal({ property, onClose, onSaved }: Pr
     setPhotoError('');
 
     try {
-      // Compresses, uploads the original, and writes the -400/-1600 variants.
+      // Compresses, uploads the original, and writes the display variants.
       const result = await uploadPropertyPhoto(file, (f) => {
         const ext = f.name.split('.').pop() || 'jpg';
         return `${property.id}/${Date.now()}.${ext}`;
@@ -992,7 +992,7 @@ export default function HostPropertyEditModal({ property, onClose, onSaved }: Pr
                   <div className="w-full h-40 rounded-lg overflow-hidden">
                     <StoragePhoto
                       src={coverPhotoUrl}
-                      size="large"
+                      size="medium"
                       alt={t('host.propertyEditModal.currentCoverAlt')}
                       width={800}
                       height={320}
