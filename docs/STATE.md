@@ -38,6 +38,24 @@ Re-check anything here against production before relying on it.
 
 ---
 
+## 0. Live business risks
+
+**Vercel Hobby plan: rentcottage.ge is outside its terms. Upgrade to Pro
+pending (owner, recorded 2026-12-24).** Section 4 of Vercel's Terms of Service
+(updated 19 Oct 2026) limits Hobby to personal or non-commercial use, and lets
+Vercel disable or remove a Hobby deployment with or without notice.
+rentcottage.ge takes card payments, so it needs Pro. Until the upgrade, the
+whole site can go offline without warning. This is a live risk to the
+business, not a nice-to-have.
+
+- Low usage does not protect it: 1.3 of 100 GB transfer in the 30 days to
+  2026-12-24. The issue is the kind of use, not the amount.
+- Terms: https://vercel.com/legal/terms (section and date checked 2026-12-24).
+- **Closed when** the Vercel team `rentcottage's projects` is on Pro. Then
+  delete this entry.
+
+---
+
 ## 1. What is deployed today
 
 ### Edge functions (Supabase project `fkjkyzpunatzkovqxyzp`)
@@ -1111,6 +1129,28 @@ imported nowhere (dead code), left alone.
 - become-host and corporate forms: unchanged, and **nothing stops a
   non-Georgian** — no phone validation client- or server-side; only admin
   approval gates them.
+
+---
+
+## 1n. Photo sizes — 800px copy for phones (preview branch `perf/photo-800`, not live)
+
+Every photo has three WebP copies: `-400`, `-800` (new) and `-1600`. All 962
+live photos got their `-800` file on 2026-12-24, made from the local backup.
+The files are in the bucket already; the code that uses them is on the branch.
+
+- Phones (up to 767px wide) load `-800` for the listing's main photo and the
+  full-screen gallery. Larger screens still load `-1600`.
+- `srcset` is not used on purpose: browsers multiply by the pixel ratio, so a
+  3x phone would still pick 1600.
+- The admin panel, host dashboard and listing activities no longer load
+  full-size originals for small previews.
+- Photos added in the admin Photo Manager now get all three copies. Before,
+  they got none, so visitors downloaded the original.
+- `/book-experience` still loads originals. Its bucket has no copies, and there
+  are no experiences today.
+- The live storage cleanup (branch `fix/become-host-photo-reuse`) already
+  recognises `-800`. Any new size must be added there **before** files are
+  uploaded, or the monthly sweep deletes them.
 
 ---
 
