@@ -51,6 +51,9 @@ export default function BecomeHost() {
   const [guestTierPrices, setGuestTierPrices] = useState<Record<number, string>>({});
   const [hostCaptchaToken, setHostCaptchaToken] = useState('');
   const hostCaptchaRef = useRef<HCaptchaLib>(null);
+  // Photos already uploaded in this visit. A failed submit is retried with the
+  // same files, and uploading them again would leave the first set unused.
+  const uploadedPhotos = useRef(new WeakMap<File, string>());
 
   const [formData, setFormData] = useState({
     propertyType: '',
@@ -220,6 +223,11 @@ export default function BecomeHost() {
       //    full-resolution camera files before they ever leave the browser.
       const photoUrls: string[] = [];
       for (const photo of formData.photos) {
+        const existingUrl = uploadedPhotos.current.get(photo);
+        if (existingUrl) {
+          photoUrls.push(existingUrl);
+          continue;
+        }
         const result = await uploadPropertyPhoto(photo, (f) => {
           const safeName = f.name.replace(/\s+/g, '-').replace(/[^a-zA-Z0-9.\-_]/g, '');
           return `${Date.now()}-${safeName}`;
@@ -228,6 +236,7 @@ export default function BecomeHost() {
           console.error('Photo upload error:', result.error);
           continue;
         }
+        uploadedPhotos.current.set(photo, result.url);
         photoUrls.push(result.url);
       }
 
@@ -264,6 +273,7 @@ export default function BecomeHost() {
 
       if (response.ok) {
         setSubmitStatus('success');
+        uploadedPhotos.current = new WeakMap(); // the next listing gets its own files
         hostCaptchaRef.current?.resetCaptcha();
         setHostCaptchaToken('');
         // Reset all form fields after successful submission
