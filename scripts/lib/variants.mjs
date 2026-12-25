@@ -6,10 +6,11 @@ export const PHOTO_BUCKET = 'property-photos';
 
 export const PHOTO_VARIANTS = {
   thumb: { edge: 400, quality: 70 },
+  medium: { edge: 800, quality: 74 },
   large: { edge: 1600, quality: 78 },
 };
 
-export const VARIANT_RE = /-(400|1600)\.webp$/i;
+export const VARIANT_RE = /-(400|800|1600)\.webp$/i;
 
 /** `<dir>/<name>.<ext>` → `<dir>/<name>-<edge>.webp` (last extension only). */
 export function variantPath(path, edge) {

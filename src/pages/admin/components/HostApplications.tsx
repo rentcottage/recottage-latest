@@ -1,3 +1,4 @@
+import StoragePhoto from '../../../components/feature/StoragePhoto';
 import { useState, useEffect, useCallback } from 'react';
 import { useT } from '../../../i18n';
 import PhotoManager from './PhotoManager';
@@ -521,7 +522,7 @@ function DetailModal({
               </p>
               {activePhoto && (
                 <div className="w-full h-56 rounded-xl overflow-hidden bg-gray-100 mb-3">
-                  <img src={activePhoto} alt="" className="w-full h-full object-cover" />
+                  <StoragePhoto src={activePhoto} size="medium" className="w-full h-full object-cover" />
                 </div>
               )}
               <div className="flex gap-2 flex-wrap">
@@ -533,7 +534,7 @@ function DetailModal({
                       activePhoto === url ? 'border-red-400' : 'border-transparent hover:border-gray-300'
                     }`}
                   >
-                    <img src={url} alt={`Photo ${i + 1}`} className="w-full h-full object-cover" />
+                    <StoragePhoto src={url} size="thumb" alt={`Photo ${i + 1}`} className="w-full h-full object-cover" />
                   </button>
                 ))}
               </div>
