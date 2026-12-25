@@ -275,7 +275,7 @@ export default function HostPropertiesSection({ properties, loading, onRefresh }
             <div className="relative h-80">
               <StoragePhoto
                 src={selectedPhoto.urls[selectedPhoto.index]}
-                size="large"
+                size="medium"
                 loading="eager"
                 alt={t('host.properties.propertyPhoto')}
                 width={768}

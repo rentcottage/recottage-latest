@@ -7,7 +7,7 @@
  * JPEG q0.8 at ≤2000px, like the existing originals, and so does the admin
  * Photo Manager (since 2026-11-30; it saved WebP before). Typically 60–90%
  * smaller than the raw camera file. The
- * smaller display sizes (-400 / -1600 WebP) are stored next to the original by
+ * smaller display sizes (-400 / -800 / -1600 WebP) are stored next to the original by
  * src/lib/photoUpload.ts; see src/lib/imageUrl.ts.
  *
  * Guarantees:
@@ -132,7 +132,7 @@ function flattenOnWhite(ctx: CanvasRenderingContext2D, width: number, height: nu
 
 /**
  * Re-encodes `file` as WebP with its longest edge capped at `maxEdge` (never
- * upscaled). Used for the stored -400 / -1600 display variants. Resolves null
+ * upscaled). Used for the stored -400 / -800 / -1600 display variants. Resolves null
  * when the type isn't compressible, decoding fails, or this browser can't
  * encode WebP — callers treat that as "no variant", which the display side
  * already handles by falling back to the original. Never throws.

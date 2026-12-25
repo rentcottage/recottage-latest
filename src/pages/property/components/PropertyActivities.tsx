@@ -1,3 +1,4 @@
+import StoragePhoto from '../../../components/feature/StoragePhoto';
 import { useEffect, useState } from 'react';
 import { useT } from '../../../i18n';
 import {
@@ -51,12 +52,9 @@ export default function PropertyActivities({ propertyId }: { propertyId: string 
         {activities.map((a) => (
           <div key={a.id} className="border border-gray-200 rounded-xl overflow-hidden flex flex-col bg-white">
             {a.image_url && (
-              <div
-                className="h-36 bg-gray-100"
-                style={{ backgroundImage: `url('${a.image_url}')`, backgroundSize: 'cover', backgroundPosition: 'center' }}
-                role="img"
-                aria-label={a.title}
-              />
+              <div className="h-36 bg-gray-100">
+                <StoragePhoto src={a.image_url} size="medium" alt={a.title} className="w-full h-full object-cover" />
+              </div>
             )}
             <div className="p-4 flex flex-col gap-2 flex-1">
               <div className="flex items-start gap-2.5 min-w-0">

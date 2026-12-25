@@ -38,6 +38,24 @@ Re-check anything here against production before relying on it.
 
 ---
 
+## 0. Live business risks
+
+**Vercel Hobby plan: rentcottage.ge is outside its terms. Upgrade to Pro
+pending (owner, recorded 2026-12-24).** Section 4 of Vercel's Terms of Service
+(updated 19 Oct 2026) limits Hobby to personal or non-commercial use, and lets
+Vercel disable or remove a Hobby deployment with or without notice.
+rentcottage.ge takes card payments, so it needs Pro. Until the upgrade, the
+whole site can go offline without warning. This is a live risk to the
+business, not a nice-to-have.
+
+- Low usage does not protect it: 1.3 of 100 GB transfer in the 30 days to
+  2026-12-24. The issue is the kind of use, not the amount.
+- Terms: https://vercel.com/legal/terms (section and date checked 2026-12-24).
+- **Closed when** the Vercel team `rentcottage's projects` is on Pro. Then
+  delete this entry.
+
+---
+
 ## 1. What is deployed today
 
 ### Edge functions (Supabase project `fkjkyzpunatzkovqxyzp`)
@@ -86,7 +104,8 @@ comparing hashes, never by the counter.**
 
 ### Migrations applied to production
 
-All sixteen, in order:
+In order. Migrations from 2026-12-04 on that are missing from this list are
+described in §1h–§1k; the full set is `supabase/migrations/`:
 
 ```
 20260917130000_ical_export_tokens.sql
@@ -105,6 +124,10 @@ All sixteen, in order:
 20261203120000_social_dispatch_cron.sql        ← 2026-12-03, pg_cron dispatch of social.yml
 20261203140000_social_videos_allow_jpeg.sql    ← 2026-12-03, Instagram crops
 20261203160000_profiles_phone_verified_server_only.sql ← 2026-12-03, §1g
+20261224180000_storage_cleanup.sql                    ← 2026-12-24, §1m
+20261224180100_storage_cleanup_cron.sql               ← 2026-12-24, §1m
+20261224190000_rejected_listing_photo_retention.sql   ← 2026-12-24, §1m
+20261224190100_rejected_listing_photo_retention_cron.sql ← 2026-12-24, §1m
 ```
 
 Verified live on 2026-09-21: view `marketing_weekly_stats` present, view
@@ -1161,6 +1184,28 @@ files, 49.6 MB; total then 491.7 MB). Their old URLs are in
 quota can now return 402. The 17 Nov–17 Dec cycle used 4.93 of 5 GB cached
 egress, 3.9 GB of it on 27 Nov, the day of the photo backup and compression.
 Do not bulk-download the bucket on the Free plan.
+
+---
+
+## 1n. Photo sizes — 800px copy for phones (live 2026-12-25)
+
+Every photo has three WebP copies: `-400`, `-800` (new) and `-1600`. All 962
+live photos got their `-800` file on 2026-12-24, made from the local backup.
+The code was merged to `main` on 2026-12-25.
+
+- Phones (up to 767px wide) load `-800` for the listing's main photo and the
+  full-screen gallery. Larger screens still load `-1600`.
+- `srcset` is not used on purpose: browsers multiply by the pixel ratio, so a
+  3x phone would still pick 1600.
+- The admin panel, host dashboard and listing activities no longer load
+  full-size originals for small previews.
+- Photos added in the admin Photo Manager now get all three copies. Before,
+  they got none, so visitors downloaded the original.
+- `/book-experience` still loads originals. Its bucket has no copies, and there
+  are no experiences today.
+- The storage cleanup (§1m)
+  recognises `-800`. Any new size must be added there **before** files are
+  uploaded, or the monthly sweep deletes them.
 
 ---
 

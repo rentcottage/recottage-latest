@@ -8,6 +8,7 @@
  *
  *   property-photos/<dir>/<name>.<ext>          the original (never deleted)
  *   property-photos/<dir>/<name>-1600.webp      longest edge ≤1600, q≈78
+ *   property-photos/<dir>/<name>-800.webp       longest edge ≤800,  q≈74
  *   property-photos/<dir>/<name>-400.webp       longest edge ≤400,  q≈70
  *
  * The variants are written by scripts/optimize-images.mjs (existing photos)
@@ -27,11 +28,12 @@ export const PHOTO_BUCKET = 'property-photos';
 const OBJECT_PREFIX = `/storage/v1/object/public/${PHOTO_BUCKET}/`;
 
 /** Use case → stored size. 'original' is the untouched upload. */
-export type PhotoSize = 'thumb' | 'large' | 'original';
+export type PhotoSize = 'thumb' | 'medium' | 'large' | 'original';
 
 export const PHOTO_VARIANTS = {
   thumb: { edge: 400, quality: 70 },  // cards, search, mosaic tiles, thumb strips, host dashboard
-  large: { edge: 1600, quality: 78 }, // property gallery hero + lightbox
+  medium: { edge: 800, quality: 74 }, // gallery hero + lightbox on phones, mid-size previews
+  large: { edge: 1600, quality: 78 }, // gallery hero + lightbox on larger screens
 } as const;
 
 /** Is this one of our property-photos objects (so variants can exist)? */
@@ -40,7 +42,7 @@ export function isPhotoObjectUrl(url: string): boolean {
 }
 
 /** A variant already? Never derive a variant of a variant. */
-const VARIANT_RE = /-(400|1600)\.webp$/i;
+const VARIANT_RE = /-(400|800|1600)\.webp$/i;
 
 /**
  * `<dir>/<name>.<ext>` → `<dir>/<name>-<edge>.webp`. Only the LAST extension is
@@ -64,4 +66,14 @@ export function getPhotoUrl(url: string, size: PhotoSize): string {
   const [noQuery] = url.split(/[?#]/);
   if (VARIANT_RE.test(noQuery)) return noQuery;
   return variantPath(noQuery, PHOTO_VARIANTS[size].edge);
+}
+
+/**
+ * The size for a photo that fills the screen's width: a phone gets the 800px
+ * copy, about a third of the bytes of the 1600px one. Not done with srcset:
+ * browsers multiply by the pixel ratio, so a 3x phone would still take 1600.
+ * 767px is Tailwind's `md` breakpoint, where the gallery changes layout.
+ */
+export function fullWidthPhotoSize(): PhotoSize {
+  return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches ? 'medium' : 'large';
 }
